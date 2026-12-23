@@ -1,0 +1,28 @@
+model:
+  vocab_size: 8192
+  d_model: 384
+  n_layers: 8
+  n_heads: 6
+  d_ff: 1536
+  max_seq_len: 512
+  use_geometry: true
+  use_soft_quant: true
+  use_geom_attn_bias: false
+  use_clock_gate: false
+  use_parity_gate: false
+  use_graph_mp: false
+  use_fold: false
+
+data:
+  dataset: tinystories
+  tokenizer: artifacts/tokenizer_8k
+  seq_len: 512
+  streaming: true
+
+train:
+  output_dir: runs/ablation_quant_only
+  batch_size: 8
+  grad_accum: 4
+  max_steps: 4000
+  lr: 3.0e-4
+  gradient_checkpointing: true

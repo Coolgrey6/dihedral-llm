@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Architecture · Dihedral-E8</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <header class="site">
+    <div class="wrap nav">
+      <a class="brand" href="index.html">DIHEDRAL <span>E8</span></a>
+      <nav class="links">
+        <a href="index.html">Overview</a>
+        <a class="active" href="architecture.html">Architecture</a>
+        <a href="demo.html">Demo</a>
+        <a href="https://www.dihedralcore.com">dihedralcore.com</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <div class="kicker">Decoder stack</div>
+      <h1>Geometry is optional. The baseline is the same network with the flags off.</h1>
+      <p class="lead">RoPE, RMSNorm, and SwiGLU stay in both runs. Geometry adds small 8-D projections, frozen root buffers, and a few learned scales.</p>
+    </section>
+
+    <section class="card">
+      <h2>Forward path</h2>
+      <div class="formula">
+tokens → embedding<br />
+→ N × [ RMSNorm → causal attention (+ optional E₈ bias) → residual × clock gate<br />
+   RMSNorm → SwiGLU → residual × clock gate<br />
+   optional: soft-quantize to 240 roots → fold → project back<br />
+   optional: Green/shell parity gate<br />
+   optional: root-graph message passing ]<br />
+→ RMSNorm → tied LM head
+      </div>
+    </section>
+
+    <section>
+      <h2>Modules</h2>
+      <div class="grid two">
+        <div class="card">
+          <h3>Soft quantization</h3>
+          <p>Hidden states project to ℝ⁸. A temperature softmax over distances to the 240 roots produces a convex combination. A straight-through mix writes that combination back into the residual stream.</p>
+        </div>
+        <div class="card">
+          <h3>Geometric attention bias</h3>
+          <p>Queries and keys are assigned to roots. Attention scores receive inner-product, same-shell, and Green-parity terms. This uses the Gram matrix directly.</p>
+        </div>
+        <div class="card">
+          <h3>Clock gate and fold</h3>
+          <p>Layer ℓ maps to n = ℓ mod 14. Residual gain follows κ(n) = φ^(−|D(n)−4|). Folding scales inactive coordinates by the Theory III rule.</p>
+        </div>
+        <div class="card">
+          <h3>Parity and graph</h3>
+          <p>Nearest-root Green labels gate channels. Optional message passing pools tokens onto the 56-regular root graph. Graph passing is off by default.</p>
+        </div>
+        <div class="card">
+          <h3>Model B later ladder</h3>
+          <p>Model B keeps Model A and adds χ, the 16 crossings, same-sign and 600-cell message passing, the certified window cycle, hinge gates, and a phonon/phason split. Regge and market readings stay out of the loss.</p>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Matched sizes</h2>
+      <table>
+        <thead><tr><th>Config</th><th>Width</th><th>Layers</th><th>Params</th><th>Geometry</th></tr></thead>
+        <tbody>
+          <tr><td>tiny baseline</td><td>384</td><td>8</td><td>22.0M</td><td>off</td></tr>
+          <tr><td>tiny Model A</td><td>384</td><td>8</td><td>23.3M</td><td>founding</td></tr>
+          <tr><td>tiny Model B</td><td>384</td><td>8</td><td>29.4M</td><td>later ladder</td></tr>
+          <tr><td>small Model A</td><td>512</td><td>10</td><td>49.0M</td><td>founding</td></tr>
+          <tr><td>small Model B</td><td>512</td><td>10</td><td>62.4M</td><td>later ladder</td></tr>
+          <tr><td>medium Model A</td><td>512</td><td>12</td><td>58.0M</td><td>founding</td></tr>
+          <tr><td>medium Model B</td><td>512</td><td>12</td><td>74.1M</td><td>later ladder</td></tr>
+        </tbody>
+      </table>
+      <p class="lead">Counts assume the 8k tokenizer. GPT-2’s 50k embedding table adds about 16M parameters.</p>
+    </section>
+
+    <section class="card">
+      <h2>Related E₈ transformer</h2>
+      <p>Sovereign-Lila-E8 already soft-quantizes to the 240 roots and adds a per-head geometric bias. Reported TinyStories numbers include ~40M parameters, validation loss around 0.44–0.53, and longer samples without a hard loop. Those figures use a 2048-token vocabulary and are not a matched baseline for this repo. Dihedral-E8 adds shells, Green parity, the clock, and folding, and keeps a flag-identical vanilla decoder for comparison.</p>
+    </section>
+  </main>
+
+  <footer class="site">
+    <div class="wrap">Architecture notes live in <span class="mono">docs/ARCHITECTURE.md</span> in the repository.</div>
+  </footer>
+  <script src="js/main.js"></script>
+</body>
+</html>

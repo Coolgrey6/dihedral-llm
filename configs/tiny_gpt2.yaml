@@ -1,0 +1,29 @@
+# Convenience config: GPT-2 tokenizer, no local BPE training.
+# Embedding table is larger, so this run is ~38M rather than ~22M.
+model:
+  vocab_size: 50257
+  d_model: 384
+  n_layers: 8
+  n_heads: 6
+  d_ff: 1536
+  max_seq_len: 512
+  use_geometry: true
+  use_soft_quant: true
+  use_geom_attn_bias: true
+  use_clock_gate: true
+  use_parity_gate: true
+  use_fold: true
+
+data:
+  dataset: tinystories
+  tokenizer: gpt2
+  seq_len: 512
+  streaming: true
+
+train:
+  output_dir: runs/tiny_gpt2
+  batch_size: 8
+  grad_accum: 4
+  max_steps: 4000
+  lr: 3.0e-4
+  gradient_checkpointing: true

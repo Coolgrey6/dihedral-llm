@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dihedral-E₈ LLM — Controlled Lattice Geometry Benchmarks | DihedralCore</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="nav-inner">
+      <a class="brand" href="index.html">
+        <span>DihedralCore</span>
+        <span class="brand-badge">Dihedral-E₈ LLM</span>
+      </a>
+      <nav class="nav-links">
+        <a href="index.html" class="active">Overview</a>
+        <a href="comparison.html">Side-by-Side</a>
+        <a href="paper.html">Research Paper</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="eyebrow">Pass 1 Controlled Empirical Study</div>
+      <h1>Does E₈ Lattice Geometry Improve Language Models?</h1>
+      <p class="lead">
+        We built and benchmarked autoregressive transformers augmented with frozen E₈ root-system, 600-cell,
+        and 14-step clock geometry against exact parameter-matched vanilla transformers across English text,
+        algorithmic extrapolation, and planted E₈ graph walks.
+      </p>
+      <div class="btn-row">
+        <a class="btn btn-primary" href="paper.html">Read the Full Paper</a>
+        <a class="btn" href="comparison.html">Plain-English vs. Technical Comparison</a>
+        <a class="btn" href="#live-demo">Live Side-by-Side Chat Roadmap</a>
+      </div>
+    </section>
+
+    <!-- Audience Mode Toggle -->
+    <section>
+      <div class="mode-bar" role="tablist" aria-label="Explanation level">
+        <button class="mode-btn active" id="btn-plain" onclick="setMode('plain')">Non-Technical Summary</button>
+        <button class="mode-btn" id="btn-tech" onclick="setMode('tech')">Technical Summary</button>
+      </div>
+
+      <div id="view-plain" class="card">
+        <h3>The Short Version (Plain English)</h3>
+        <p>
+          We wanted to find out whether giving an AI language model a built-in mathematical compass — specifically
+          the 240-point <strong>E₈ crystal lattice</strong> and a 14-step geometric clock — helps it learn faster or
+          predict text better than a standard AI model.
+        </p>
+        <p>
+          <strong>What surprised us:</strong> At first, our geometry model ("Model B") beat the standard model by
+          nearly 5% on children's stories. Before celebrating, we ran a strict fairness check: we gave the standard
+          model the <em>exact same number of brain cells (parameters)</em> as Model B. Once both models were the exact
+          same size (29.4 million parameters), they essentially <strong>tied</strong> on English stories.
+        </p>
+        <p>
+          <strong>Where geometry genuinely won:</strong> When we tested both same-sized models on data that actually
+          follows E₈ graph rules (random walks across the 240-node E₈ root graph), the geometry model crushed the
+          standard model — cutting its remaining prediction error by <strong>33.2%</strong> across every single run.
+          In short: <em>geometry doesn't magically boost ordinary English on its own, but when the task has matching
+          mathematical structure, the built-in lattice bias gives a huge, reliable advantage.</em>
+        </p>
+      </div>
+
+      <div id="view-tech" class="card hidden">
+        <h3>The Short Version (Technical)</h3>
+        <p>
+          We evaluated four matched decoder-only models (22.0M–29.4M params, 8k BPE, <code>seq_len=512</code>,
+          <code>batch=8×4</code>, 4,000 steps) on TinyStories after resolving a double-label-shift bug in
+          <code>PackedTokenStream</code>. Model B (founding E₈ quantizer/bias + later-ladder χ/crossing bias,
+          same-sign MP, 600-cell MP, window cycle, hinge gate, phonon split, ClockRoPE) lowered validation loss
+          from <code>1.5878</code> to <code>1.5382</code> vs. the 22.0M baseline.
+        </p>
+        <p>
+          However, a parameter-matched vanilla control (<code>d_ff=2340</code>, 29,436,288 params vs. Model B's
+          29,436,544) achieved <code>val_loss = 1.5395</code> (Δ = <code>0.0013</code> nats, within single-seed noise),
+          showing ~97.5% of the TinyStories gain came from parameter count rather than geometric inductive bias, at
+          ~3.1× wall-clock cost.
+        </p>
+        <p>
+          Conversely, on 3-seed planted E₈ root-graph random walks (240 nodes, 56-regular, entropy floor
+          <code>ln(56) = 4.0254</code>), parameter-matched <code>full_geom</code> (1.33M params) achieved
+          <code>4.2049 ± 0.0050</code> vs. baseline <code>4.2942 ± 0.0031</code> — a <strong>−0.0893 nat (&gt;17σ)</strong>
+          gain reducing excess KL divergence by <strong>33.2%</strong>.
+        </p>
+      </div>
+    </section>
+
+    <!-- Key Metrics -->
+    <section class="grid-3">
+      <div class="card">
+        <span class="pill pill-amber">TinyStories · 29.4M Param-Matched</span>
+        <div class="stat-value">1.5382 vs 1.5395</div>
+        <div class="stat-label">Model B vs. Param-Matched Baseline val_loss (ppl 4.66 vs 4.66 — statistical tie)</div>
+      </div>
+      <div class="card card-highlight">
+        <span class="pill pill-green">Planted E₈ Walk · 3 Seeds (&gt;17σ)</span>
+        <div class="stat-value">−33.2% KL</div>
+        <div class="stat-label">Excess divergence above ln(56) floor cut from +0.2688 to +0.1795 nats at exact param parity</div>
+      </div>
+      <div class="card">
+        <span class="pill pill-blue">Bug Catch · Double Label Shift</span>
+        <div class="stat-value">2.53 → 1.54</div>
+        <div class="stat-label">Fixing two-token-ahead shifting cut perplexity from 12.53 down to 4.66 across all models</div>
+      </div>
+    </section>
+
+    <!-- Chart 1: TinyStories 4-Model Benchmark -->
+    <section>
+      <h2>1. TinyStories 4-Model Controlled Benchmark (4,000 Steps)</h2>
+      <p class="lead">
+        Lower validation loss and perplexity are better. Comparing Model B against both the original 22.0M baseline
+        and the 29.4M parameter-matched control isolates architecture from parameter count.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th>Geometry</th>
+              <th class="num">Params</th>
+              <th class="num">T4 Time</th>
+              <th class="num">Val Loss</th>
+              <th class="num">Perplexity</th>
+              <th class="num">Δ vs 22M Base</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Baseline</strong></td>
+              <td>Off</td>
+              <td class="num">22,026,624</td>
+              <td class="num">~30 min</td>
+              <td class="num">1.5878</td>
+              <td class="num">4.89</td>
+              <td class="num">—</td>
+            </tr>
+            <tr>
+              <td><strong>Model A</strong></td>
+              <td>Founding E₈ stack</td>
+              <td class="num">23,344,664</td>
+              <td class="num">~83 min</td>
+              <td class="num">1.5872</td>
+              <td class="num">4.89</td>
+              <td class="num">−0.0006</td>
+            </tr>
+            <tr>
+              <td><strong>Param-Matched Baseline</strong></td>
+              <td>Off (<code>d_ff=2340</code>)</td>
+              <td class="num">29,436,288</td>
+              <td class="num">~38 min</td>
+              <td class="num">1.5395</td>
+              <td class="num">4.66</td>
+              <td class="num">−0.0483</td>
+            </tr>
+            <tr>
+              <td><strong>Model B</strong></td>
+              <td>Founding + Later-Ladder</td>
+              <td class="num">29,436,544</td>
+              <td class="num">~118 min</td>
+              <td class="num">1.5382</td>
+              <td class="num">4.66</td>
+              <td class="num">−0.0496</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Chart 2: Planted E8 Walk -->
+    <section>
+      <h2>2. Planted E₈ Root-Graph Walk (3 Seeds, Exact Param Parity)</h2>
+      <p class="lead">
+        Sequences are uniform random walks on the 240-node, 56-regular E₈ root graph. The theoretical entropy floor
+        is <code>ln(56) = 4.0254</code> nats. Bars show <strong>excess KL divergence above the floor</strong> (smaller is better).
+      </p>
+
+      <div class="card">
+        <div class="bar-group">
+          <div class="bar-row">
+            <span><strong>Baseline</strong> (1.33M)</span>
+            <div class="bar-track"><div class="bar-fill muted" style="width: 98%;"></div></div>
+            <span class="bar-num">+0.2688</span>
+          </div>
+          <div class="bar-row">
+            <span><strong>ClockRoPE</strong> (1.33M)</span>
+            <div class="bar-track"><div class="bar-fill amber" style="width: 100%;"></div></div>
+            <span class="bar-num">+0.2735</span>
+          </div>
+          <div class="bar-row">
+            <span><strong>Full Geometry</strong> (1.33M)</span>
+            <div class="bar-track"><div class="bar-fill green" style="width: 65.6%;"></div></div>
+            <span class="bar-num">+0.1795</span>
+          </div>
+        </div>
+        <p class="stat-label" style="margin: 0.75rem 0 0;">
+          3-seed mean val_loss: Baseline <code>4.2942 ± 0.0031</code> · ClockRoPE <code>4.2989 ± 0.0032</code> ·
+          Full Geometry <code>4.2049 ± 0.0050</code> (−0.0893 nats, &gt;17σ).
+        </p>
+      </div>
+    </section>
+
+    <!-- Live Demo & Pass 2 Roadmap -->
+    <section id="live-demo">
+      <h2>3. Side-by-Side Live Chat &amp; Pass 2 Roadmap</h2>
+      <div class="grid-2">
+        <div class="card">
+          <span class="pill pill-blue">Live Side-by-Side Arena</span>
+          <h3>Compare Unchanged vs. Dihedral-E₈ Live</h3>
+          <p>
+            Try any prompt below — it runs simultaneously on <strong>Qwen2.5-1.5B-Instruct (Unchanged)</strong> on the
+            left and <strong>+ Dihedral-E₈ Geometry Adapter</strong> on the right.
+          </p>
+          <p class="stat-label">
+            <a href="https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-arena" target="_blank" rel="noopener">Open full-screen on Hugging Face Spaces ↗</a>
+          </p>
+          <iframe
+            src="https://you-are-ok-enough-dihedral-e8-arena.hf.space"
+            title="Dihedral-E8 Side-by-Side Arena"
+            style="width:100%; height:560px; border:1px solid var(--border); border-radius:10px; background:#0d111a;"
+            loading="lazy">
+          </iframe>
+        </div>
+        <div class="card card-highlight">
+          <span class="pill pill-green">Pass 2 · Qwen2.5-1.5B-Instruct · GSM8K</span>
+          <h3>Zero-Initialized E₈ Adapters on a Pretrained LLM</h3>
+          <p>
+            We added zero-initialized residual adapters (1.38M trainable params, 0.09% of the model) to a frozen
+            Qwen2.5-1.5B-Instruct and trained them on math word problems. Both an E₈ adapter and a parameter-matched
+            control roughly doubled the improvement over the untouched model.
+          </p>
+          <ul style="margin: 0.5rem 0 0; padding-left: 1.2rem; color: var(--text-muted);">
+            <li>Untouched base: <strong>28.0%</strong> exact accuracy (200 test problems)</li>
+            <li>Parameter-matched control: <strong>46.5%</strong></li>
+            <li>Dihedral-E₈ adapter: <strong>47.5%</strong> (within sampling noise of the control)</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    DihedralCore · Dihedral-E₈ LLM Research · All results verified from reproducible runs in <code>BENCHMARK_RESULTS.md</code>.
+  </footer>
+
+  <script>
+    function setMode(mode) {
+      document.getElementById('view-plain').classList.toggle('hidden', mode !== 'plain');
+      document.getElementById('view-tech').classList.toggle('hidden', mode !== 'tech');
+      document.getElementById('btn-plain').classList.toggle('active', mode === 'plain');
+      document.getElementById('btn-tech').classList.toggle('active', mode === 'tech');
+    }
+  </script>
+</body>
+</html>

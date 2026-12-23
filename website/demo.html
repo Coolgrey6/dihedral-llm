@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Demo · Dihedral-E8</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <header class="site">
+    <div class="wrap nav">
+      <a class="brand" href="index.html">DIHEDRAL <span>E8</span></a>
+      <nav class="links">
+        <a href="index.html">Overview</a>
+        <a href="architecture.html">Architecture</a>
+        <a class="active" href="demo.html">Demo</a>
+        <a href="https://www.dihedralcore.com">dihedralcore.com</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <div class="kicker">Generation demo</div>
+      <h1>Host a Space after the first TinyStories checkpoint exists.</h1>
+      <p class="lead">This static page does not run the model in the browser. Train a checkpoint, then launch the Gradio script or publish a Hugging Face Space.</p>
+    </section>
+
+    <section class="card">
+      <h2>Local demo</h2>
+      <div class="formula">
+pip install gradio<br />
+python scripts/demo_gradio.py --checkpoint runs/tiny_geometry/hf
+      </div>
+      <p>The Space placeholder link will go here after upload:</p>
+      <p><a class="btn" href="https://huggingface.co/spaces">Hugging Face Spaces</a></p>
+      <p class="mono">SPACE_URL = https://huggingface.co/spaces/&lt;user&gt;/dihedral-e8</p>
+    </section>
+
+    <section class="grid two">
+      <div class="card">
+        <h3>Suggested prompts</h3>
+        <ul>
+          <li>Once upon a time</li>
+          <li>Lily found a small red ball</li>
+          <li>The dog wanted to help his friend</li>
+        </ul>
+        <p>Compare 256-token and 1024-token samples against the matched baseline. Watch repetition, not just fluency.</p>
+      </div>
+      <div class="card">
+        <h3>What to publish with a sample</h3>
+        <ul>
+          <li>Checkpoint hash and config</li>
+          <li>Tokenizer identity</li>
+          <li>Temperature and top-k</li>
+          <li>Geometry flags on or off</li>
+        </ul>
+        <p>A `.car.json` receipt records those hashes. It does not certify that the sample is good.</p>
+      </div>
+    </section>
+
+    <section>
+      <h2>Interactive geometry already online</h2>
+      <p>
+        <a href="https://www.dihedralcore.com/e8-explorer">E₈ &amp; 600-cell explorer</a> ·
+        <a href="https://www.dihedralcore.com/lab">Theory lab</a> ·
+        <a href="https://www.dihedralcore.com/lattice-folding">lattice folding</a>
+      </p>
+    </section>
+  </main>
+
+  <footer class="site">
+    <div class="wrap">Drop this <span class="mono">website/</span> folder under dihedralcore.com as a subdirectory or subdomain.</div>
+  </footer>
+  <script src="js/main.js"></script>
+</body>
+</html>

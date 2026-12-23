@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dihedral-E8 · Geometric language model</title>
+  <meta name="description" content="A small transformer with E8, icosian, Green-parity, and dimensional-clock inductive biases, built from the Dihedral Core research notes." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <header class="site">
+    <div class="wrap nav">
+      <a class="brand" href="index.html">DIHEDRAL <span>E8</span></a>
+      <nav class="links">
+        <a class="active" href="index.html">Overview</a>
+        <a href="architecture.html">Architecture</a>
+        <a href="demo.html">Demo</a>
+        <a href="https://www.dihedralcore.com">dihedralcore.com</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <div class="kicker">Research prototype · free-GPU scale</div>
+      <h1>A language model with a frozen E₈ prior.</h1>
+      <p class="lead">
+        Dihedral-E8 is a 22–74M parameter decoder that can optionally project hidden states onto the 240 roots of E₈,
+        bias attention with shell and Green-parity labels, and gate residuals with the 14-step dimensional clock.
+        The geometry is an inductive bias. It is not a physical theory.
+      </p>
+      <p>
+        <a class="btn" href="architecture.html">Read the architecture</a>
+        <a class="btn" href="demo.html">Demo instructions</a>
+        <a class="btn" href="https://www.dihedralcore.com/e8-explorer">E₈ explorer</a>
+      </p>
+    </section>
+
+    <section class="grid three">
+      <div class="card"><div class="stat">240</div><p>E₈ roots of length √2. Gram spectrum 60⁸ 0²³². Adjacency spectrum 56, 28, 8, −2, −4.</p></div>
+      <div class="card"><div class="stat amber">120 + 120</div><p>Elser–Sloane projection onto two icosian shells of radius 1 and φ. Green median agrees with the shells on 224 roots.</p></div>
+      <div class="card"><div class="stat green">14</div><p>Clock steps. D(n) = 8 − |(n mod 14) − 7| cycles 1 through 8 and back to 2.</p></div>
+    </section>
+
+    <section>
+      <h2>Mathematical motivation</h2>
+      <p class="lead">The source structures are the public Dihedral Core notes and explorers. This project uses them as frozen buffers inside a transformer.</p>
+      <div class="grid two">
+        <div class="card">
+          <h3>Quaternionic map</h3>
+          <div class="formula">q ↦ q² + C(φ)<br />C(φ) = ½(φ + i + φ⁻¹ j)<br />|C(φ)| = 1, escape radius φ</div>
+          <p>Green’s potential ranks the 240 projected roots. A median split is a labeling, not a proof that the shells have been recovered.</p>
+        </div>
+        <div class="card">
+          <h3>Fold and residual</h3>
+          <div class="formula">D(n) coordinates keep weight 1<br />others × φ^(−(8 − D(n)))<br />δ = 2π − 5 arccos(1/3)</div>
+          <p>Opposite parity signs cancel a matching twist. The deficit itself stays open. The model may use that residual as an optional regularizer.</p>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Dimensional clock</h2>
+      <p class="lead">Layer index selects a clock step. Residual gates peak on the 4-dimensional steps, marked in green. The apex is amber.</p>
+      <div class="clock" id="clock-strip"></div>
+    </section>
+
+    <section>
+      <h2>What this is for</h2>
+      <div class="grid two">
+        <div class="card">
+          <h3>In scope</h3>
+          <ul>
+            <li>Matched TinyStories comparison: baseline, Model A, and Model B</li>
+            <li>Ablations of quantization, attention bias, clock, parity, and later-ladder flags</li>
+            <li>Free Colab / Kaggle training with resumable checkpoints</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Out of scope</h3>
+          <ul>
+            <li>SOTA claims on large benchmarks</li>
+            <li>Physical readings of the clock or deficit</li>
+            <li>Unmatched loss comparisons against public TinyStories models</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Source notes and tools</h2>
+      <p>
+        <a href="https://www.dihedralcore.com">dihedralcore.com</a> ·
+        <a href="https://www.dihedralcore.com/learn">STEM notes</a> ·
+        <a href="https://www.dihedralcore.com/e8-explorer">E₈ &amp; 600-cell explorer</a> ·
+        <a href="https://www.dihedralcore.com/lab">unified lab</a> ·
+        <a href="https://www.dihedralcore.com/verify">Dihedral Verify (.car)</a> ·
+        <a href="https://www.donniebugden.com/Hypercomplex_Dynamical_Parity_on_E8.pdf">selector note</a>
+      </p>
+    </section>
+  </main>
+
+  <footer class="site">
+    <div class="wrap">
+      Dihedral-E8 · Donald Bugden · <span id="year"></span> · Geometry from Dihedral Core, used here as a model prior.
+    </div>
+  </footer>
+  <script src="js/main.js"></script>
+</body>
+</html>

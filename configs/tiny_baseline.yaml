@@ -1,0 +1,41 @@
+# Matched vanilla decoder. Geometry master switch is off.
+model:
+  vocab_size: 8192
+  d_model: 384
+  n_layers: 8
+  n_heads: 6
+  d_ff: 1536
+  max_seq_len: 512
+  dropout: 0.0
+  tie_embeddings: true
+  use_geometry: false
+  use_soft_quant: false
+  use_geom_attn_bias: false
+  use_clock_gate: false
+  use_parity_gate: false
+  use_graph_mp: false
+  use_fold: false
+  use_quat_nonlinearity: false
+
+data:
+  dataset: tinystories
+  tokenizer: artifacts/tokenizer_8k
+  seq_len: 512
+  streaming: true
+  train_split: train
+  val_split: validation
+
+train:
+  output_dir: runs/tiny_baseline
+  batch_size: 8
+  grad_accum: 4
+  max_steps: 4000
+  warmup_steps: 200
+  lr: 3.0e-4
+  min_lr: 3.0e-5
+  weight_decay: 0.1
+  grad_clip: 1.0
+  gradient_checkpointing: true
+  log_every: 20
+  eval_every: 200
+  save_every: 200

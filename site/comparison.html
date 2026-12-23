@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Side-by-Side Comparison — Plain English vs. Technical | DihedralCore</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="nav-inner">
+      <a class="brand" href="index.html">
+        <span>DihedralCore</span>
+        <span class="brand-badge">Dihedral-E₈ LLM</span>
+      </a>
+      <nav class="nav-links">
+        <a href="index.html">Overview</a>
+        <a href="comparison.html" class="active">Side-by-Side</a>
+        <a href="paper.html">Research Paper</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="eyebrow">Side-by-Side Breakdown</div>
+      <h1>Plain-English vs. Technical Explanations</h1>
+      <p class="lead">
+        Every experiment, bug catch, and finding from Pass 1 explained in two parallel columns:
+        accessible language on the left, full engineering and statistical detail on the right.
+      </p>
+    </section>
+
+    <!-- Pair 1: What we built -->
+    <h2>1. What Is Dihedral-E₈?</h2>
+    <div class="sbs-pair">
+      <div class="sbs-col plain">
+        <span class="sbs-tag">Non-Technical</span>
+        <h3>A Standard AI Brain With a Built-In Crystal Compass</h3>
+        <p>
+          Standard language models learn purely from scratch with blank matrices of numbers. Dihedral-E₈ keeps the
+          exact same core transformer engine, then adds fixed mathematical guide rails based on the
+          <strong>E₈ lattice</strong> (a famously symmetric 8-dimensional crystal with 240 points), the
+          <strong>600-cell</strong> (a 4D geometric shape), and a <strong>14-step rhythmic clock</strong>.
+        </p>
+        <p>
+          The question we tested: does giving the AI this built-in geometric skeleton help it learn better or faster
+          than an ordinary AI of the exact same size?
+        </p>
+      </div>
+      <div class="sbs-col tech">
+        <span class="sbs-tag">Technical</span>
+        <h3>Frozen Discrete-Geometry Buffers + Differentiable Residual Modules</h3>
+        <p>
+          Built on a SwiGLU + RMSNorm + RoPE causal decoder (<code>d_model=384</code>, <code>n_layers=8</code>,
+          <code>n_heads=6</code>, <code>vocab=8192</code>, <code>max_seq_len=512</code>).
+        </p>
+        <p>
+          <strong>Model A</strong> adds soft E₈ root quantization (STE), geometric attention bias (inner product,
+          icosian shell, Green parity), fold weights, and a 14-step clock gate. <strong>Model B</strong> adds the
+          later-ladder stack: coordinate charge (χ) and 16-crossing attention biases, same-sign and 600-cell graph
+          message passing, window-axis cycling, hinge gating, phonon/phason splitting, and layer-scaled
+          <code>ClockRoPE</code>.
+        </p>
+      </div>
+    </div>
+
+    <!-- Pair 2: Double shift bug -->
+    <h2>2. The Critical Bug Catch Before Cloud Training</h2>
+    <div class="sbs-pair">
+      <div class="sbs-col plain">
+        <span class="sbs-tag">Non-Technical</span>
+        <h3>We Caught the Models Guessing Two Words Ahead Instead of One</h3>
+        <p>
+          During our very first tests, all models produced clumsy sentences and unusually high error scores.
+          When we inspected the training pipeline closely, we found a subtle wiring bug: the data loader shifted
+          each sentence by one word, and the model shifted it a <em>second</em> time — forcing every AI to guess
+          two words into the future instead of the very next word.
+        </p>
+        <p>
+          Fixing that single line immediately cut the models' confusion (perplexity) by more than half, from
+          <strong>12.5 down to 4.7</strong>, and turned gibberish into coherent children's stories.
+        </p>
+      </div>
+      <div class="sbs-col tech">
+        <span class="sbs-tag">Technical</span>
+        <h3>Double Label Shift in <code>PackedTokenStream</code> × <code>forward()</code></h3>
+        <p>
+          <code>PackedTokenStream</code> originally yielded <code>labels = block[1:]</code> while
+          <code>DihedralForCausalLM.forward()</code> applied standard Hugging Face shifting
+          (<code>logits[:, :-1]</code> vs. <code>labels[:, 1:]</code>), training on <code>x_{t+2}</code> given
+          <code>x_{\le t}</code>.
+        </p>
+        <p>
+          Updating <code>datasets.py</code> to yield <code>labels = x.clone()</code> aligned next-token cross-entropy
+          exactly with hand-computed targets, dropped TinyStories <code>val_loss</code> from <code>2.37–2.53</code>
+          to <code>1.54–1.59</code>, and verified all 13 unit tests.
+        </p>
+      </div>
+    </div>
+
+    <!-- Pair 3: TinyStories & Param-Matched Control -->
+    <h2>3. English Stories (TinyStories) &amp; Why Size-Matching Mattered</h2>
+    <div class="sbs-pair">
+      <div class="sbs-col plain">
+        <span class="sbs-tag">Non-Technical</span>
+        <h3>An Honest Control Prevented a False Victory</h3>
+        <p>
+          On English children's stories, Model B scored noticeably better than our 22-million-parameter baseline
+          (error <code>1.538</code> vs. <code>1.588</code>). That looked like a 5% win — until we noticed Model B's
+          extra geometric layers had grown its size to <strong>29.4 million parameters</strong>.
+        </p>
+        <p>
+          So we ran a fair rematch: a plain baseline widened to the exact same <strong>29.4 million</strong> size.
+          It scored <code>1.539</code> — virtually identical to Model B, and trained <strong>3× faster</strong>.
+          The honest takeaway: on ordinary English text at this scale, the gain came from extra capacity, not
+          geometry.
+        </p>
+      </div>
+      <div class="sbs-col tech">
+        <span class="sbs-tag">Technical</span>
+        <h3>29.4M Parameter-Matched Control (<code>d_ff = 2340</code>)</h3>
+        <p>
+          At 4,000 steps on Kaggle T4 (<code>lr=3e-4→3e-5</code>):
+          <br />• Baseline (22,026,624 params): <code>val_loss = 1.5878</code> (ppl 4.89, ~30 min)
+          <br />• Model A (23,344,664 params): <code>val_loss = 1.5872</code> (ppl 4.89, ~83 min)
+          <br />• Param-Matched Baseline (29,436,288 params): <code>val_loss = 1.5395</code> (ppl 4.66, ~38 min)
+          <br />• Model B (29,436,544 params): <code>val_loss = 1.5382</code> (ppl 4.66, ~118 min)
+        </p>
+        <p>
+          The <code>0.0013</code>-nat gap between Model B and the 29.4M control is well inside single-seed variance;
+          ~97.5% of the apparent <code>−0.0496</code> gain over the 22M baseline was attributable to the +7.4M
+          parameter increase.
+        </p>
+      </div>
+    </div>
+
+    <!-- Pair 4: Structured & Planted E8 -->
+    <h2>4. Where Geometry Actually Wins: Planted E₈ Graph Walks</h2>
+    <div class="sbs-pair">
+      <div class="sbs-col plain">
+        <span class="sbs-tag">Non-Technical</span>
+        <h3>A Massive, Repeatable Win When the Data Has Lattice Structure</h3>
+        <p>
+          Next we tested two questions: (1) Does geometry help on general puzzles like copying or modular arithmetic?
+          (2) Does it help when the data itself moves along an E₈ crystal?
+        </p>
+        <p>
+          On general copying, modular sums, and period-14 sequences, the geometry models matched the plain baseline.
+          <strong>On E₈ crystal walks, however, the full geometry model beat the exact same-sized baseline on
+          every single run</strong> — cutting its remaining error above the theoretical limit by a full
+          <strong>33.2%</strong>. That proves the math inside the layers really works when the problem matches the
+          geometry.
+        </p>
+      </div>
+      <div class="sbs-col tech">
+        <span class="sbs-tag">Technical</span>
+        <h3>3-Seed Algorithmic, Extrapolation, and Planted-Graph Benchmarks</h3>
+        <p>
+          <strong>General structured tasks (3 seeds, 1,000 steps, ~1.05M params):</strong> Modular running sum
+          (mod 8), associative KV recall, and sequence copy showed no reliable separation between <code>baseline</code>,
+          <code>clock_rope</code>, and <code>light_geom</code>; all collapsed near chance at 2×–3× length. On
+          period-14 extrapolation (<code>L=64→256</code>), vanilla RoPE already achieved 100.0%.
+        </p>
+        <p>
+          <strong>Planted E₈ random walks (3 seeds, 300 steps, 1.33M param-matched, floor <code>ln(56)=4.0254</code>):</strong>
+          <code>baseline</code> = <code>4.2942 ± 0.0031</code>, <code>clock_rope</code> = <code>4.2989 ± 0.0032</code>,
+          <code>full_geom</code> = <strong><code>4.2049 ± 0.0050</code></strong> (−0.0893 nats, &gt;17σ, −33.2% excess KL).
+        </p>
+      </div>
+    </div>
+
+    <!-- Full Model Matrix -->
+    <h2>5. Pretrained LLM: Qwen2.5-1.5B on Math (Pass 2)</h2>
+    <div class="sbs-pair">
+      <div class="sbs-col plain">
+        <span class="sbs-tag">Non-Technical</span>
+        <h3>Adding a Small Add-On to a Popular AI Model</h3>
+        <p>
+          We took a widely used AI model (Qwen2.5-1.5B) and gave it a small add-on that changes less than 0.1% of its
+          settings. Then we trained the add-on on grade-school math word problems. We made two versions of the add-on:
+          a standard one, and one built on the E₈ geometry. Both had the same size.
+        </p>
+        <p>
+          Before training, the model solved 28 out of 100 problems correctly. After training, the standard add-on got
+          46.5%, and the E₈ add-on got 47.5%. Both add-ons helped a lot. The E₈ version was only one problem ahead,
+          which is within the luck of the test, so the geometry did not clearly help here.
+        </p>
+      </div>
+      <div class="sbs-col tech">
+        <span class="sbs-tag">Technical</span>
+        <h3>Zero-Initialized Residual Adapters, Exact Parameter Match</h3>
+        <p>
+          Qwen2.5-1.5B-Instruct (1.545B params) is frozen. Each of its 28 decoder layers gets a rank-16 residual
+          adapter, initialized so the output is identical to the base model at step 0 (verified: max logit diff
+          <code>0.0</code>). Each adapter set has 1,383,452 trainable parameters.
+        </p>
+        <p>
+          Trained 400 steps, <code>grad_accum=4</code>, <code>lr=3e-4 → 3e-5</code>, fp16 autocast on a Kaggle T4.
+          Answer loss (n=100): base <code>0.8286</code>, control <code>0.4172</code>, E₈ <code>0.4173</code>. Exact
+          accuracy (n=200, greedy): base <code>28.0%</code>, control <code>46.5%</code>, E₈ <code>47.5%</code>.
+          Standard error ≈ 3.5 points, so the E₈ vs control gap is not significant.
+        </p>
+      </div>
+    </div>
+
+    <h2>6. All Tested Variants at a Glance</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Variant</th>
+            <th>Config</th>
+            <th>Key Inductive Bias</th>
+            <th>Overhead</th>
+            <th>Verdict</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Baseline</strong></td>
+            <td><code>tiny_baseline.yaml</code></td>
+            <td>Standard RoPE + SwiGLU</td>
+            <td>1.0× speed</td>
+            <td>Reference control (22.0M)</td>
+          </tr>
+          <tr>
+            <td><strong>Param-Matched Baseline</strong></td>
+            <td><code>tiny_param_matched_baseline.yaml</code></td>
+            <td>Standard RoPE + wider FFN (<code>d_ff=2340</code>)</td>
+            <td>~1.25× speed</td>
+            <td>Ties Model B on TinyStories (29.4M)</td>
+          </tr>
+          <tr>
+            <td><strong>Model A</strong></td>
+            <td><code>tiny_geometry.yaml</code></td>
+            <td>Soft E₈ quantizer, Green parity, clock gate</td>
+            <td>~2.8× slower</td>
+            <td>Ties 22M Baseline on TinyStories</td>
+          </tr>
+          <tr class="row-win">
+            <td><strong>Model B / Full Geom</strong></td>
+            <td><code>tiny_model_b.yaml</code></td>
+            <td>Model A + χ/crossing bias, same-sign &amp; 600-cell MP, hinge, phonon, ClockRoPE</td>
+            <td>~3.1× slower</td>
+            <td>Ties 29.4M Baseline on English; <strong>−33.2% KL win (&gt;17σ) on E₈ walks</strong></td>
+          </tr>
+          <tr>
+            <td><strong>Light Geometry</strong></td>
+            <td><code>tiny_light_geom.yaml</code></td>
+            <td>ClockRoPE + χ/crossing bias + WindowCycle + ClockGate (exact 22.0M)</td>
+            <td>~1.8× slower</td>
+            <td>Zero-extra-param control; ready for Pass 2 adapter tests</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    DihedralCore · <a href="index.html">Overview</a> · <a href="paper.html">Read the Full Paper</a>
+  </footer>
+</body>
+</html>

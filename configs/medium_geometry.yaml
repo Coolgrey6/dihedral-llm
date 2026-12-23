@@ -1,0 +1,37 @@
+model:
+  vocab_size: 8192
+  d_model: 512
+  n_layers: 12
+  n_heads: 8
+  d_ff: 2048
+  max_seq_len: 1024
+  dropout: 0.0
+  tie_embeddings: true
+  use_geometry: true
+  use_soft_quant: true
+  use_geom_attn_bias: true
+  use_clock_gate: true
+  use_parity_gate: true
+  use_graph_mp: false
+  use_fold: true
+
+data:
+  dataset: tinystories
+  tokenizer: artifacts/tokenizer_8k
+  seq_len: 1024
+  streaming: true
+
+train:
+  output_dir: runs/medium_geometry
+  batch_size: 2
+  grad_accum: 16
+  max_steps: 12000
+  warmup_steps: 400
+  lr: 2.0e-4
+  min_lr: 2.0e-5
+  weight_decay: 0.1
+  grad_clip: 1.0
+  gradient_checkpointing: true
+  log_every: 20
+  eval_every: 400
+  save_every: 400

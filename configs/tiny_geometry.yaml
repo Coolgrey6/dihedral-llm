@@ -1,0 +1,48 @@
+# Tiny Dihedral-E8. Same width/depth/vocab as tiny_baseline.
+model:
+  vocab_size: 8192
+  d_model: 384
+  n_layers: 8
+  n_heads: 6
+  d_ff: 1536
+  max_seq_len: 512
+  dropout: 0.0
+  tie_embeddings: true
+  use_geometry: true
+  use_soft_quant: true
+  use_geom_attn_bias: true
+  use_clock_gate: true
+  use_parity_gate: true
+  use_graph_mp: false
+  use_fold: true
+  use_quat_nonlinearity: false
+  ste: true
+  quant_temperature: 0.35
+  quant_mix: 0.15
+  geom_bias_scale: 0.08
+  clock_gate_scale: 0.12
+  parity_gate_scale: 0.05
+  residual_loss_weight: 0.0
+
+data:
+  dataset: tinystories
+  tokenizer: artifacts/tokenizer_8k
+  seq_len: 512
+  streaming: true
+  train_split: train
+  val_split: validation
+
+train:
+  output_dir: runs/tiny_geometry
+  batch_size: 8
+  grad_accum: 4
+  max_steps: 4000
+  warmup_steps: 200
+  lr: 3.0e-4
+  min_lr: 3.0e-5
+  weight_decay: 0.1
+  grad_clip: 1.0
+  gradient_checkpointing: true
+  log_every: 20
+  eval_every: 200
+  save_every: 200

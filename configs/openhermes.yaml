@@ -1,0 +1,31 @@
+model:
+  vocab_size: 8192
+  d_model: 384
+  n_layers: 8
+  n_heads: 6
+  d_ff: 1536
+  max_seq_len: 512
+  use_geometry: true
+  use_soft_quant: true
+  use_geom_attn_bias: true
+  use_clock_gate: true
+  use_parity_gate: true
+  use_fold: true
+
+data:
+  dataset: openhermes
+  tokenizer: artifacts/tokenizer_8k
+  seq_len: 512
+  streaming: true
+  train_split: train
+  val_split: train
+
+train:
+  output_dir: runs/openhermes
+  batch_size: 4
+  grad_accum: 8
+  max_steps: 4000
+  warmup_steps: 200
+  lr: 2.0e-4
+  min_lr: 2.0e-5
+  gradient_checkpointing: true

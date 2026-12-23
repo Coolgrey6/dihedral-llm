@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Controlled Evaluation of E₈ Lattice and Discrete-Clock Inductive Biases in Autoregressive Transformers</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="nav-inner">
+      <a class="brand" href="index.html">
+        <span>DihedralCore</span>
+        <span class="brand-badge">Dihedral-E₈ LLM</span>
+      </a>
+      <nav class="nav-links">
+        <a href="index.html">Overview</a>
+        <a href="comparison.html">Side-by-Side</a>
+        <a href="paper.html" class="active">Research Paper</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <article class="paper">
+      <div class="paper-title">
+        <div class="eyebrow">DihedralCore Technical Report · Pass 1 &amp; Pass 2</div>
+        <h1>Controlled Evaluation of E₈ Lattice, 600-Cell, and Discrete-Clock Inductive Biases in Autoregressive Transformers</h1>
+        <div class="paper-meta">
+          Donnie Bugden · DihedralCore Research · December 2026
+        </div>
+        <div class="btn-row no-print" style="justify-content: center; margin-top: 1.1rem;">
+          <button class="btn btn-primary" onclick="window.print()">Print / Save as PDF</button>
+          <a class="btn" href="comparison.html">View Plain-English vs. Technical Summary</a>
+        </div>
+      </div>
+
+      <section class="abstract">
+        <h3 style="margin-top: 0;">Abstract</h3>
+        <p style="margin-bottom: 0;">
+          We present a controlled empirical investigation of <strong>Dihedral-E₈</strong>, a set of discrete-geometry
+          modules built from the 240-root E₈ lattice, the 120-vertex 600-cell, and a 14-step dihedral clock. We test
+          them in three settings, always against exact parameter-matched controls. (1) Trained from scratch on
+          TinyStories, the full stack (29.4M parameters) reaches validation loss <code>1.5382</code>, but a
+          parameter-matched vanilla transformer reaches <code>1.5395</code>, so the apparent gain comes from parameter
+          count. (2) On sequences that are random walks on the 240-node E₈ root graph, the full stack (1.33M parameters)
+          beats the matched baseline by <strong>−0.0893 nats (&gt;17σ over 3 seeds)</strong>, cutting excess KL above the
+          entropy floor by <strong>33.2%</strong>. (3) As zero-initialized residual adapters on the pretrained
+          Qwen2.5-1.5B-Instruct model (1.38M trainable parameters, 0.09%), both the E₈ adapter and the parameter-matched
+          control raise GSM8K exact accuracy from <code>28.0%</code> to about <code>47%</code> on 200 test problems
+          (<code>47.5%</code> vs <code>46.5%</code>, a difference within sampling noise). The geometry helps on data that
+          has its structure, and is neutral on general English and math at matched parameter count.
+        </p>
+      </section>
+
+      <h2>1. Introduction</h2>
+      <p>
+        Modern autoregressive language models rely on unconstrained dense projections and continuous sinusoidal
+        positional embeddings (RoPE). A natural architectural question is whether injecting exact discrete symmetry —
+        specifically the 240 roots of the E₈ lattice, its icosian projection into the 600-cell, Green-function parity
+        sectors, and a 14-step golden-ratio clock — provides a useful inductive bias for next-token prediction.
+      </p>
+      <p>
+        Architectural ablations frequently suffer from two confounds: (1) uncompensated parameter growth when new
+        sub-modules are added to a transformer block, and (2) silent data-pipeline bugs that distort relative rankings.
+        We document both: a pipeline correction that reduced validation perplexity from ~12.5 to ~4.7, and a strict
+        parameter-matched control study across natural language, algorithmic extrapolation, planted lattice data, and a
+        pretrained LLM.
+      </p>
+
+      <h2>2. Architecture &amp; Variants</h2>
+      <p>
+        All from-scratch models share a pre-norm SwiGLU causal decoder backbone (RMSNorm, Rotary Positional Embeddings,
+        tied input/output embeddings, dropout 0.0). Frozen geometric tensors are computed once from exact algebraic
+        definitions and registered as non-trainable buffers:
+      </p>
+      <ul>
+        <li><strong>Baseline (22,026,624 params):</strong> Vanilla decoder (<code>d_model=384</code>, <code>n_layers=8</code>, <code>n_heads=6</code>, <code>d_ff=1536</code>, <code>use_geometry=false</code>).</li>
+        <li><strong>Model A (23,344,664 params):</strong> Founding geometry stack — soft E₈ root quantization with straight-through estimator (STE), geometric attention bias (inner product, icosian shell, Green parity), fold weights, and a 14-step clock gate.</li>
+        <li><strong>Model B (29,436,544 params):</strong> Model A plus later-ladder discrete modules — coordinate charge (χ) and 16-crossing attention biases, same-sign E₈ message passing, 600-cell message passing, window-axis cycling, hinge gating, phonon/phason splitting, and layer-dependent <code>ClockRoPE</code>.</li>
+        <li><strong>Param-Matched Baseline (29,436,288 params):</strong> Exact vanilla control matching Model B within 256 parameters (0.001%) by widening <code>d_ff</code> from 1536 to 2340 with all geometry disabled.</li>
+        <li><strong>Light Geometry (22,023,792 params):</strong> Isolates <code>ClockRoPE</code>, χ/crossing attention bias, <code>WindowCycle</code>, and <code>ClockGate</code> while trimming <code>d_ff=1525</code> to remain slightly below the 22.0M baseline.</li>
+      </ul>
+      <p>
+        Pass 2 uses zero-initialized residual adapters (rank 16) attached to every decoder layer of a frozen pretrained
+        model. The E₈ adapter and the control adapter have identical trainable parameter counts (1,383,452).
+      </p>
+
+      <h2>3. Experimental Setup &amp; Double-Shift Bug Resolution</h2>
+      <p>
+        TinyStories models were trained for 4,000 optimizer steps with 8,192-token BPE vocabulary, <code>seq_len=512</code>,
+        effective batch size 32 (<code>8 × 4</code> gradient accumulation), AdamW (<code>lr=3e-4 → 3e-5</code> cosine,
+        200-step warmup, weight decay 0.1, gradient clip 1.0) on Kaggle GPU T4 x2.
+      </p>
+      <div class="callout amber">
+        <strong>Pipeline Verification (Double Label Shift):</strong> Early local runs exhibited unusually high
+        validation loss (<code>2.37–2.53</code>, perplexity <code>10.7–12.5</code>) and degraded generation. Inspection
+        revealed that <code>PackedTokenStream</code> pre-shifted targets by one token while
+        <code>DihedralForCausalLM.forward()</code> applied Hugging Face causal shifting a second time, training models
+        to predict two tokens ahead. Restoring <code>labels = x.clone()</code> in <code>datasets.py</code> aligned
+        cross-entropy exactly with single-step next-token prediction and lowered TinyStories validation loss to
+        <code>1.54–1.59</code> (perplexity <code>4.66–4.89</code>). All earlier runs were archived and excluded.
+      </div>
+
+      <h2>4. Results</h2>
+
+      <h3>4.1 Natural Language: TinyStories (4,000 Steps)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th class="num">Params</th>
+              <th class="num">T4 Wall Time</th>
+              <th class="num">Final Val Loss</th>
+              <th class="num">Perplexity</th>
+              <th class="num">Δ vs 22M Base</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Baseline</td>
+              <td class="num">22,026,624</td>
+              <td class="num">~30 min</td>
+              <td class="num">1.5878</td>
+              <td class="num">4.89</td>
+              <td class="num">—</td>
+            </tr>
+            <tr>
+              <td>Model A (Founding)</td>
+              <td class="num">23,344,664</td>
+              <td class="num">~83 min</td>
+              <td class="num">1.5872</td>
+              <td class="num">4.89</td>
+              <td class="num">−0.0006</td>
+            </tr>
+            <tr>
+              <td>Param-Matched Baseline</td>
+              <td class="num">29,436,288</td>
+              <td class="num">~38 min</td>
+              <td class="num">1.5395</td>
+              <td class="num">4.66</td>
+              <td class="num">−0.0483</td>
+            </tr>
+            <tr>
+              <td>Model B (Full Ladder)</td>
+              <td class="num">29,436,544</td>
+              <td class="num">~118 min</td>
+              <td class="num">1.5382</td>
+              <td class="num">4.66</td>
+              <td class="num">−0.0496</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        At equal parameter count (29.4M), Model B and the vanilla Param-Matched Baseline are statistically
+        indistinguishable (<code>1.5382</code> vs. <code>1.5395</code>, Δ = <code>0.0013</code> nats). Roughly 97.5% of
+        Model B's apparent improvement over the 22.0M baseline is explained by its +7.4M additional parameters, while
+        requiring ~3.1× more wall-clock training time.
+      </p>
+
+      <h3>4.2 Algorithmic &amp; Length-Extrapolation Benchmarks (3 Seeds)</h3>
+      <p>
+        To test whether lightweight geometry improves structured reasoning or zero-shot length extrapolation, we trained
+        parameter-matched 4-layer models (~1.05M params, <code>d_model=128</code>, 1,000 steps, 3 seeds) on modular
+        running sums (mod 8), associative key-value recall, and sequence copying, as well as a period-14 sequence task
+        (1.30M params, 300 steps, 3 seeds, trained at <code>L=64</code> and evaluated up to <code>L=256</code>).
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Task</th>
+              <th>Model</th>
+              <th class="num">In-Dist (1×)</th>
+              <th class="num">Extrap (2×)</th>
+              <th class="num">Extrap (3× / 4×)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Mod-8 Running Sum (L=24→48→72)</td>
+              <td>baseline / clock_rope / light_geom</td>
+              <td class="num">100.0 / 100.0 / 100.0%</td>
+              <td class="num">12.8 / 14.1 / 13.2%</td>
+              <td class="num">12.8 / 13.2 / 12.7%</td>
+            </tr>
+            <tr>
+              <td>Associative KV Recall (12→24→36)</td>
+              <td>baseline / clock_rope / light_geom</td>
+              <td class="num">20.2 / 19.0 / 19.5%</td>
+              <td class="num">17.7 / 17.4 / 18.2%</td>
+              <td class="num">15.0 / 17.7 / 15.5%</td>
+            </tr>
+            <tr>
+              <td>Sequence Copy (L=16→32→48)</td>
+              <td>baseline / clock_rope / light_geom</td>
+              <td class="num">100.0 / 100.0 / 100.0%</td>
+              <td class="num">6.1 / 5.9 / 5.7%</td>
+              <td class="num">7.3 / 7.2 / 7.2%</td>
+            </tr>
+            <tr>
+              <td>Period-14 Extrap (L=64→128→256)</td>
+              <td>baseline / clock_rope / full_geom</td>
+              <td class="num">100.0 / 100.0 / 100.0%</td>
+              <td class="num">100.0 / 100.0 / 100.0%</td>
+              <td class="num">100.0 / 98.8 / 99.2%</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        Across all four non-lattice tasks, no geometry variant produced a reliable advantage over the vanilla baseline:
+        all models collapsed near random chance at 2×–3× length on mod-8 and copy, associative recall differences lay
+        within ~1σ, and standard RoPE already solved fixed-offset period-14 extrapolation at 100.0% through 4× length.
+      </p>
+
+      <h3>4.3 Planted E₈ Root-Graph Random Walks (3 Seeds, Exact Param Parity)</h3>
+      <p>
+        We tested whether the E₈/ladder modules yield a measurable sample-efficiency advantage when the data generating
+        process explicitly matches the frozen lattice structure. Sequences of length 64 were sampled as uniform random
+        walks on the 240-node, 56-regular E₈ root graph, where the exact Bayes-optimal cross-entropy floor is
+        <code>ln(56) = 4.0254</code> nats. All three models were matched to ~1.33M parameters and trained for 300 steps
+        across 3 seeds.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th class="num">Params</th>
+              <th class="num">Val Loss (mean ± sd)</th>
+              <th class="num">Excess KL over ln(56)</th>
+              <th class="num">Relative KL Reduction</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>baseline</code></td>
+              <td class="num">1,332,352</td>
+              <td class="num">4.2942 ± 0.0031</td>
+              <td class="num">+0.2688 nats</td>
+              <td class="num">—</td>
+            </tr>
+            <tr>
+              <td><code>clock_rope</code></td>
+              <td class="num">1,332,352</td>
+              <td class="num">4.2989 ± 0.0032</td>
+              <td class="num">+0.2735 nats</td>
+              <td class="num">+1.7% (worse)</td>
+            </tr>
+            <tr class="row-win">
+              <td><strong><code>full_geom</code> (Model B stack)</strong></td>
+              <td class="num"><strong>1,332,440</strong></td>
+              <td class="num"><strong>4.2049 ± 0.0050</strong></td>
+              <td class="num"><strong>+0.1795 nats</strong></td>
+              <td class="num"><strong>−33.2% (&gt;17σ)</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout green">
+        <strong>Core Positive Finding:</strong> When sequence transitions live on the E₈ root graph, the full geometric
+        stack beats an exact parameter-matched vanilla transformer by <strong>−0.0893 nats (&gt;17σ)</strong>, cutting
+        excess KL divergence above the theoretical entropy floor by one-third. Notably, <code>clock_rope</code> alone
+        provides no benefit here, confirming that the gain comes from the E₈/600-cell spatial and graph-bias modules.
+      </div>
+
+      <h3>4.4 Pretrained LLM: Qwen2.5-1.5B-Instruct on GSM8K (Pass 2)</h3>
+      <p>
+        We attached zero-initialized residual adapters (rank 16, one per decoder layer) to the frozen
+        Qwen2.5-1.5B-Instruct model. The E₈ adapter and the parameter-matched control each have 1,383,452 trainable
+        parameters (0.0895% of the 1.545B base model). Each adapter was trained for 400 steps on the GSM8K training set
+        (<code>grad_accum=4</code>, <code>lr=3e-4 → 3e-5</code> cosine, fp16 autocast on a Kaggle T4). Answer loss is
+        scored on 100 test problems and exact final-number accuracy on the first 200 test problems, greedy decoding.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Variant</th>
+              <th class="num">Trainable Params</th>
+              <th class="num">Train Time (T4)</th>
+              <th class="num">Answer Loss (n=100)</th>
+              <th class="num">Exact Acc (n=200)</th>
+              <th class="num">Δ vs Untouched</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Untouched base</td>
+              <td class="num">0</td>
+              <td class="num">—</td>
+              <td class="num">0.8286</td>
+              <td class="num">28.0% (56/200)</td>
+              <td class="num">—</td>
+            </tr>
+            <tr>
+              <td>Control adapter (param-matched)</td>
+              <td class="num">1,383,452</td>
+              <td class="num">6.9 min</td>
+              <td class="num">0.4172</td>
+              <td class="num">46.5% (93/200)</td>
+              <td class="num">+18.5 pts</td>
+            </tr>
+            <tr class="row-win">
+              <td><strong>Dihedral-E₈ adapter</strong></td>
+              <td class="num"><strong>1,383,452</strong></td>
+              <td class="num">8.1 min</td>
+              <td class="num">0.4173</td>
+              <td class="num"><strong>47.5% (95/200)</strong></td>
+              <td class="num"><strong>+19.5 pts</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout amber">
+        <strong>Result:</strong> Both adapters roughly double the answer-loss improvement over the untouched model and
+        lift exact accuracy by about 18–19 points. The E₈ adapter is 2 problems ahead of the control. At n=200 the
+        standard error is about 3.5 points, so this gap is not significant. <strong>We do not claim the E₈ adapter
+        beats the parameter-matched control on GSM8K.</strong> An earlier 40-question sample suggested a 5-point lead;
+        that did not hold up on the larger sample.
+      </div>
+
+      <h2>5. Discussion</h2>
+      <p>
+        Taken together, the results give a consistent boundary for where the geometry helps:
+      </p>
+      <ol>
+        <li><strong>General English (TinyStories, from scratch):</strong> at matched parameter count, the E₈/ladder modules tie the vanilla transformer and cost ~3× compute.</li>
+        <li><strong>General math (GSM8K, pretrained Qwen2.5-1.5B adapters):</strong> E₈ adapters and parameter-matched control adapters are tied at this sample size. Both add about 18–19 points over the untouched model.</li>
+        <li><strong>Lattice-structured data (E₈ root-graph walks, from scratch):</strong> the full stack gives a large, reproducible sample-efficiency win (−33.2% excess KL) at identical parameter count.</li>
+      </ol>
+      <p>
+        Open question: whether the E₈ adapter helps a pretrained LLM on data that actually has E₈ structure. This has
+        not been tested. The Qwen runs above used GSM8K, which has no lattice structure, and the lattice-walk experiments
+        used small models trained from scratch.
+      </p>
+
+      <h2>6. Reproducibility</h2>
+      <p>
+        All configurations, training scripts, and evaluation harnesses are included in the repository:
+        <code>configs/tiny_baseline.yaml</code>, <code>configs/tiny_geometry.yaml</code>,
+        <code>configs/tiny_model_b.yaml</code>, <code>configs/tiny_param_matched_baseline.yaml</code>,
+        <code>configs/tiny_light_geom.yaml</code>, <code>scripts/bench_geometry.py</code>,
+        <code>scripts/bench_planted.py</code>, <code>scripts/train_pass2_adapter.py</code>, and
+        <code>BENCHMARK_RESULTS.md</code>. Pass 2 adapter weights and the summary JSON are in
+        <code>artifacts/pass2_qwen15b_gsm8k/</code>.
+      </p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    DihedralCore Research · <a href="index.html">Back to Overview</a> · <a href="comparison.html">Side-by-Side Breakdown</a>
+  </footer>
+</body>
+</html>
