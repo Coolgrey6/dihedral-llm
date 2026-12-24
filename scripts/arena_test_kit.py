@@ -126,8 +126,13 @@ def call_space(prompt: str, max_tokens: int, temperature: float, timeout_s: int 
     import urllib.request
 
     headers = {"Content-Type": "application/json"}
-    # Anonymous calls share a very small ZeroGPU quota. Set HF_TOKEN to use your own account's quota.
+    # Anonymous calls share a very small ZeroGPU quota. Set HF_TOKEN (or log in via huggingface_hub) to use your own account's quota.
     token = os.environ.get("HF_TOKEN")
+    if not token:
+        token_path = os.path.expanduser("~/.cache/huggingface/token")
+        if os.path.exists(token_path):
+            with open(token_path, encoding="utf-8") as tf:
+                token = tf.read().strip() or None
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
