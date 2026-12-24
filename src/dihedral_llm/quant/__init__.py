@@ -1,5 +1,16 @@
 """Fast O(8) E8 lattice quantization for LLM KV-caches, weights, and adapters."""
 
+from .e8_packed import (
+    E8_VORONOI_SCALE,
+    PackedE8Linear,
+    decode_e8_voronoi_codes,
+    encode_e8_voronoi_codes,
+    pack_codes,
+    pack_e8_tensor,
+    pack_model_linear_weights,
+    unpack_codes,
+    unpack_e8_tensor,
+)
 from .e8_quant import (
     E8_OPT_SCALE,
     SCALAR_OPT_STEP,
@@ -18,17 +29,25 @@ from .e8_quant import (
     rht_inverse,
     sigma3,
 )
+from .e8_triton import triton_available
 
 __all__ = [
     "E8_OPT_SCALE",
+    "E8_VORONOI_SCALE",
     "SCALAR_OPT_STEP",
+    "PackedE8Linear",
     "QuantizedKVCache",
+    "decode_e8_voronoi_codes",
     "e8_ball_count",
     "e8_ball_kmax",
+    "encode_e8_voronoi_codes",
     "fwht",
     "nearest_d8",
     "nearest_e8",
     "nearest_e8_ball",
+    "pack_codes",
+    "pack_e8_tensor",
+    "pack_model_linear_weights",
     "quantize_e8_ball",
     "quantize_linear_weights",
     "quantize_scalar_rtn",
@@ -36,4 +55,7 @@ __all__ = [
     "rht_forward",
     "rht_inverse",
     "sigma3",
+    "triton_available",
+    "unpack_codes",
+    "unpack_e8_tensor",
 ]

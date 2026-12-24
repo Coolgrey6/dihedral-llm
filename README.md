@@ -171,6 +171,17 @@ python scripts/bench_e8_quant.py --mode weights --model Qwen/Qwen2.5-1.5B-Instru
 python scripts/bench_e8_quant.py --mode kv --model Qwen/Qwen2.5-1.5B-Instruct --bits 2 3 4 --kv-layout per_channel --k-group-size 32 --sink-tokens 4 --gsm8k-n 200
 ```
 
+### Real Bit-Packed E₈ Voronoi Codec & Fused Triton Kernel
+
+Zero-LUT `E₈ / 2^b E₈` Voronoi bit-packing (`uint16` / `3×uint8` / `int32` per 8D block) with exact RHT activation folding (`PackedE8Linear`) and fused Triton CUDA decode-GEMV kernels (`e8_triton.py`), freeing FP16 weights from VRAM:
+
+```python
+from dihedral_llm.quant import pack_model_linear_weights
+stats = pack_model_linear_weights(model, bits=3, group_size=64, refine_scale=True)
+# Benchmark real VRAM, tok/s & GPU power (pynvml / nvidia-smi Joules per token) on CUDA:
+# python scripts/bench_e8_kernel.py --model Qwen/Qwen2.5-1.5B-Instruct --bits 3 4 --out e8_kernel_energy.json
+```
+
 ## Quickstart (Drop-In E₈ Adapter)
 
 ```bash

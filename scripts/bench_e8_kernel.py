@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Benchmark real bit-packed E8 Voronoi linear layers & GPU energy (VRAM, tok/s, J/tok).
+
+Usage on Kaggle GPU (T4/P100/H100):
+  python scripts/bench_e8_kernel.py --model Qwen/Qwen2.5-1.5B-Instruct --bits 3 4 --out e8_kernel_energy.json
+
+Usage locally (single-layer shapes only, CPU/MPS):
+  python scripts/bench_e8_kernel.py --layers-only --bits 2 3 4
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import os
+import subprocess
+import threading
+import time
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import torch.nn as nn
+
+from dihedral_llm.quant import PackedE8Linear, pack_model_linear_weights, triton_available
+
+
+class GPUPowerSampler:
+    """Background GPU power sampler using pynvml with nvidia-smi fallback."""
+
+    def __init__(self, device_idx: int = 0, interval_s: float = 0.05) -> None:
+        self.device_idx = device_idx
+        self.interval_s = interval_s
+        self.samples_w: List[float] = []
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._nvml_handle = None
+        self._nvml = None
+        try:
+            import pynvml  # type: ignore
+
+            pynvml.nvmlInit()
+            self._nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(device_idx)
+            self._nvml = pynvml
+        except Exception:
+            self._nvml = None
+
+    def _read_watts(self) -> Optional[float]:
+        if self._nvml is not None and self._nvml_handle is not None:
+            try:
+                return float(self._nvml.nvmlDeviceGetPowerUsage(self._nvml_handle)) / 1000.0
+            except Exception:
+                return None
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    f"--id={self.device_idx}",
+                    "--query-gpu=power.draw",
+                    "--format=csv,noheader,nounits",
+                ],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.0,
+            ).strip()
+            return float(out)
+        except Exception:
+            return None
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            w = self._read_watts()
+            if w is not None:
+                self.samples_w.append(w)
+            self._stop.wait(self.interval_s)
+
+    def start(self) -> None:
+        self.samples_w.clear()
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> Optional[float]:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        if not self.samples_w:
+            return None
+        return sum(self.samples_w) / len(self.samples_w)
+
+
+def _sync(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    elif device.type == "mps":
+        torch.mps.synchronize()
+
+
+def bench_single_layers(
+    shapes: List[Tuple[int, int]],
+    bits_list: List[int],
+    device: torch.device,
+    group_size: int = 64,
+    warmup: int = 10,
+    iters: int = 50,
+) -> List[Dict[str, object]]:
+    results: List[Dict[str, object]] = []
+    dtype = torch.float16 if device.type in ("cuda", "mps") else torch.float32
+
+    print(f"\n## Single-Layer Decode Benchmark (M=1, device={device}, triton={triton_available()})")
+    print("| Shape (N×K) | Format | Weight MB | Ratio | Latency ms | Eff. BW (GB/s) | Speedup |")
+    print("|---|---|---:|---:|---:|---:|---:|")
+
+    for n, k in shapes:
+        torch.manual_seed(0)
+        lin = nn.Linear(k, n, bias=False).to(device=device, dtype=dtype)
+        x = torch.randn(1, k, device=device, dtype=dtype)
+        fp16_bytes = n * k * 2
+
+        for _ in range(warmup):
+            _ = lin(x)
+        _sync(device)
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            _ = lin(x)
+        _sync(device)
+        fp16_ms = (time.perf_counter() - t0) * 1000.0 / iters
+        fp16_bw = (fp16_bytes / 1e9) / (fp16_ms / 1e3)
+        print(
+            f"| {n}×{k} | fp16 | {fp16_bytes/1048576:.2f} | 1.00× | "
+            f"{fp16_ms:.3f} | {fp16_bw:.1f} | 1.00× |"
+        )
+        results.append(
+            {
+                "shape": f"{n}x{k}",
+                "format": "fp16",
+                "weight_mb": round(fp16_bytes / 1048576.0, 2),
+                "compression_ratio": 1.0,
+                "latency_ms": round(fp16_ms, 4),
+                "effective_bw_gbs": round(fp16_bw, 2),
+                "speedup_vs_fp16": 1.0,
+            }
+        )
+
+        for b in bits_list:
+            plin = PackedE8Linear.from_linear(lin, bits=b, group_size=group_size, refine_scale=False)
+            w_bytes = plin.memory_bytes(include_bias=False)
+            ratio = fp16_bytes / w_bytes
+            for _ in range(warmup):
+                _ = plin(x)
+            _sync(device)
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                _ = plin(x)
+            _sync(device)
+            ms = (time.perf_counter() - t0) * 1000.0 / iters
+            bw = (w_bytes / 1e9) / (ms / 1e3)
+            speedup = fp16_ms / ms
+            print(
+                f"| {n}×{k} | e8_{b}b | {w_bytes/1048576:.2f} | {ratio:.2f}× | "
+                f"{ms:.3f} | {bw:.1f} | {speedup:.2f}× |"
+            )
+            results.append(
+                {
+                    "shape": f"{n}x{k}",
+                    "format": f"e8_{b}b",
+                    "weight_mb": round(w_bytes / 1048576.0, 2),
+                    "compression_ratio": round(ratio, 3),
+                    "latency_ms": round(ms, 4),
+                    "effective_bw_gbs": round(bw, 2),
+                    "speedup_vs_fp16": round(speedup, 3),
+                }
+            )
+    return results
+
+
+def bench_model_energy(
+    model_name: str,
+    bits_list: List[int],
+    device: torch.device,
+    group_size: int = 64,
+    gen_tokens: int = 128,
+    runs: int = 3,
+) -> List[Dict[str, object]]:
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    results: List[Dict[str, object]] = []
+    prompt = "Explain why optimal sphere packing in 8 dimensions reduces rounding error in neural networks."
+    tok = AutoTokenizer.from_pretrained(model_name)
+    inp = tok(prompt, return_tensors="pt").to(device)
+
+    print(f"\n## End-to-End Model VRAM, Throughput & GPU Energy ({model_name})")
+    print("| Format | VRAM Alloc (MB) | Peak VRAM (MB) | tok/s | Avg Power (W) | J/token | Wh/1K tok |")
+    print("|---|---:|---:|---:|---:|---:|---:|")
+
+    for mode in ["fp16"] + [f"e8_{b}b" for b in bits_list]:
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
+
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name, torch_dtype=torch.float16
+        ).to(device).eval()
+
+        pack_stats: Dict[str, float] = {}
+        if mode != "fp16":
+            bits = int(mode.split("_")[1].rstrip("b"))
+            pack_stats = pack_model_linear_weights(
+                model, bits=bits, group_size=group_size, refine_scale=True
+            )
+
+        if device.type == "cuda":
+            alloc_mb = torch.cuda.memory_allocated() / 1048576.0
+            torch.cuda.reset_peak_memory_stats()
+        else:
+            alloc_mb = sum(
+                t.numel() * t.element_size()
+                for t in list(model.parameters()) + list(model.buffers())
+            ) / 1048576.0
+
+        # Warmup generation
+        with torch.no_grad():
+            _ = model.generate(**inp, max_new_tokens=16, do_sample=False, pad_token_id=tok.eos_token_id)
+        _sync(device)
+
+        sampler = GPUPowerSampler(device_idx=0) if device.type == "cuda" else None
+        if sampler is not None:
+            sampler.start()
+        t0 = time.perf_counter()
+        total_new = 0
+        with torch.no_grad():
+            for _ in range(runs):
+                out = model.generate(
+                    **inp,
+                    min_new_tokens=gen_tokens,
+                    max_new_tokens=gen_tokens,
+                    do_sample=False,
+                    pad_token_id=tok.eos_token_id,
+                )
+                total_new += out.shape[1] - inp["input_ids"].shape[1]
+        _sync(device)
+        elapsed_s = time.perf_counter() - t0
+        avg_w = sampler.stop() if sampler is not None else None
+        peak_mb = torch.cuda.max_memory_allocated() / 1048576.0 if device.type == "cuda" else alloc_mb
+        tok_s = total_new / max(elapsed_s, 1e-6)
+        j_tok = (avg_w / tok_s) if (avg_w is not None and tok_s > 0) else None
+        wh_1k = (j_tok * 1000.0 / 3600.0) if j_tok is not None else None
+
+        w_str = f"{avg_w:.1f}" if avg_w is not None else "n/a"
+        j_str = f"{j_tok:.3f}" if j_tok is not None else "n/a"
+        wh_str = f"{wh_1k:.3f}" if wh_1k is not None else "n/a"
+        print(
+            f"| {mode} | {alloc_mb:.1f} | {peak_mb:.1f} | {tok_s:.1f} | "
+            f"{w_str} | {j_str} | {wh_str} |"
+        )
+        results.append(
+            {
+                "format": mode,
+                "pack_stats": pack_stats,
+                "vram_alloc_mb": round(alloc_mb, 2),
+                "vram_peak_mb": round(peak_mb, 2),
+                "tokens_per_sec": round(tok_s, 2),
+                "avg_gpu_watts": round(avg_w, 2) if avg_w is not None else None,
+                "joules_per_token": round(j_tok, 4) if j_tok is not None else None,
+                "wh_per_1k_tokens": round(wh_1k, 4) if wh_1k is not None else None,
+                "gen_tokens_total": total_new,
+                "elapsed_sec": round(elapsed_s, 3),
+            }
+        )
+        del model
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    return results
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Benchmark packed E8 Voronoi kernels & GPU energy.")
+    parser.add_argument("--model", type=str, default="Qwen/Qwen2.5-1.5B-Instruct")
+    parser.add_argument("--bits", type=int, nargs="+", default=[3, 4])
+    parser.add_argument("--group-size", type=int, default=64)
+    parser.add_argument("--gen-tokens", type=int, default=128)
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--layers-only", action="store_true")
+    parser.add_argument("--out", type=str, default="")
+    args = parser.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    payload: Dict[str, object] = {
+        "device": str(device),
+        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "triton_available": triton_available(),
+        "bits": args.bits,
+        "group_size": args.group_size,
+        "layers": bench_single_layers([(4096, 4096), (11008, 4096)], args.bits, device, args.group_size),
+    }
+    if not args.layers_only:
+        payload["model"] = args.model
+        payload["end_to_end"] = bench_model_energy(
+            args.model, args.bits, device, args.group_size, args.gen_tokens, args.runs
+        )
+
+    if args.out:
+        out_dir = os.path.dirname(os.path.abspath(args.out))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(args.out, "w") as f:
+            json.dump(payload, f, indent=2)
+        print(f"\nSaved results to {args.out}")
+
+
+if __name__ == "__main__":
+    main()

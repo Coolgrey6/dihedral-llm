@@ -1,0 +1,443 @@
+"""Real bit-packed Conway-Sloane E8 Voronoi codec (E8 / 2^b E8) with 0-byte LUT.
+
+Physically packs 8D E8 lattice codewords into exact payload bit budgets:
+  - 2-bit: uint16 per 8D block (2.000 payload bpp)
+  - 3-bit: 3 x uint8 per 8D block (3.000 payload bpp)
+  - 4-bit: int32 per 8D block (4.000 payload bpp)
+
+Paired with an exact RHT activation-folding `PackedE8Linear` module that frees
+the original FP16 weights from VRAM and dispatches to fused Triton CUDA kernels
+when available (with a vectorized PyTorch fallback for CPU/MPS).
+"""
+
+from __future__ import annotations
+
+from typing import Dict, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .e8_quant import (
+    SCALE_REFINE_MULTS,
+    _pad_to_multiple,
+    nearest_e8,
+    rht_forward,
+    rht_inverse,
+)
+from .e8_triton import (
+    e8_voronoi_dequant_triton,
+    e8_voronoi_gemv_triton,
+    triton_available,
+)
+
+# Empirically calibrated Voronoi scale factors s_b for z = (x_rot / rms) * s_b
+E8_VORONOI_SCALE: Dict[int, float] = {
+    2: 0.96,  # ~10.11 dB Gaussian SQNR (+0.74 dB vs rot_scalar)
+    3: 1.80,  # ~15.70 dB Gaussian SQNR (+1.27 dB vs rot_scalar)
+    4: 3.30,  # ~21.13 dB Gaussian SQNR (+1.54 dB vs rot_scalar)
+}
+
+# Unimodular lower-triangular E8 basis (det(B) = 1.0)
+E8_BASIS = torch.tensor(
+    [
+        [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [-1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0],
+        [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+    ],
+    dtype=torch.float32,
+)
+E8_BASIS_INV = torch.linalg.inv(E8_BASIS.double()).float()
+# Half-lattice offset breaks symmetry around the deep hole & boosts 2-bit SQNR by +0.23 dB
+E8_OFFSET = torch.tensor([0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+# Asymmetric tie-breaker guarantees 100% bijectivity across all 2^(8*b) coset codes
+E8_TIE_EPS = torch.tensor(
+    [1.0e-3, 1.7e-3, 2.3e-3, 3.1e-3, 3.7e-3, 4.1e-3, 4.7e-3, 5.3e-3],
+    dtype=torch.float32,
+)
+
+_SHRINK_SCHEDULE: Tuple[float, ...] = (0.94, 0.86, 0.78, 0.70, 0.62, 0.54, 0.42)
+
+
+def _basis_on(device: torch.device) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        E8_BASIS.to(device=device),
+        E8_BASIS_INV.to(device=device),
+        E8_OFFSET.to(device=device),
+        E8_TIE_EPS.to(device=device),
+    )
+
+
+def decode_e8_voronoi_codes(codes: torch.Tensor, bits: int) -> torch.Tensor:
+    """Decode unsigned b-bit E8 Voronoi coset indices (..., 8) to float32 E8+a points."""
+    if bits not in (2, 3, 4):
+        raise ValueError(f"Unsupported bits={bits}; expected 2, 3, or 4")
+    if codes.shape[-1] != 8:
+        raise ValueError(f"Expected last dim == 8, got {codes.shape[-1]}")
+    m = float(1 << bits)
+    z = codes.float()
+    eps = E8_TIE_EPS.to(device=z.device, dtype=torch.float32)
+
+    # Exact sparse multiplication z @ E8_BASIS + E8_OFFSET
+    h = 0.5 * z[..., 7]
+    w0 = 2.0 * z[..., 0] - z[..., 1] + h + 0.5
+    w1 = z[..., 1] - z[..., 2] + h
+    w2 = z[..., 2] - z[..., 3] + h
+    w3 = z[..., 3] - z[..., 4] + h
+    w4 = z[..., 4] - z[..., 5] + h
+    w5 = z[..., 5] - z[..., 6] + h
+    w6 = z[..., 6] + h
+    w7 = h
+    w = torch.stack((w0, w1, w2, w3, w4, w5, w6, w7), dim=-1)
+    return w - m * nearest_e8(w * (1.0 / m) - eps)
+
+
+def encode_e8_voronoi_codes(x8: torch.Tensor, bits: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Snap 8D float vectors to bijective E8 Voronoi coset codes (..., 8) in {0..2^b-1}.
+
+    Returns (codes_int64, decoded_q8_float32) with guaranteed exact decode_e8_voronoi_codes(codes) == q8.
+    """
+    if bits not in (2, 3, 4):
+        raise ValueError(f"Unsupported bits={bits}; expected 2, 3, or 4")
+    if x8.shape[-1] != 8:
+        raise ValueError(f"Expected last dim == 8, got {x8.shape[-1]}")
+    m = 1 << bits
+    _, b_inv, offset, _ = _basis_on(x8.device)
+    xf = x8.float()
+
+    q = nearest_e8(xf - offset) + offset
+    z = torch.remainder(torch.round(torch.matmul(q - offset, b_inv)).to(torch.int64), m)
+    qd = decode_e8_voronoi_codes(z, bits)
+    bad = (qd - q).abs().amax(dim=-1) > 1e-4
+
+    for shrink in _SHRINK_SCHEDULE:
+        xc = xf * shrink
+        qc = nearest_e8(xc - offset) + offset
+        zc = torch.remainder(torch.round(torch.matmul(qc - offset, b_inv)).to(torch.int64), m)
+        qdc = decode_e8_voronoi_codes(zc, bits)
+        ok = (qdc - qc).abs().amax(dim=-1) <= 1e-4
+        take = bad & ok
+        z = torch.where(take.unsqueeze(-1), zc, z)
+        bad = bad & (~ok)
+
+    # Guaranteed fallback: zero codeword is always bijective inside the Voronoi cell
+    z = torch.where(bad.unsqueeze(-1), torch.zeros_like(z), z)
+    return z, decode_e8_voronoi_codes(z, bits)
+
+
+def pack_codes(codes: torch.Tensor, bits: int) -> torch.Tensor:
+    """Bit-pack unsigned b-bit integer codes (..., 8) into exact minimal storage dtype.
+
+      - bits=2 -> uint16 (...,)
+      - bits=3 -> uint8  (..., 3)
+      - bits=4 -> int32  (...,)  [32-bit unsigned bit pattern]
+    """
+    if bits not in (2, 3, 4):
+        raise ValueError(f"Unsupported bits={bits}; expected 2, 3, or 4")
+    if codes.shape[-1] != 8:
+        raise ValueError(f"Expected last dim == 8, got {codes.shape[-1]}")
+    z = codes.to(torch.int64)
+    mask = (1 << bits) - 1
+    z = z & mask
+    packed = torch.zeros(z.shape[:-1], dtype=torch.int64, device=z.device)
+    for i in range(8):
+        packed = packed | (z[..., i] << (i * bits))
+
+    if bits == 2:
+        return (packed & 0xFFFF).to(torch.uint16)
+    if bits == 3:
+        b0 = (packed & 0xFF).to(torch.uint8)
+        b1 = ((packed >> 8) & 0xFF).to(torch.uint8)
+        b2 = ((packed >> 16) & 0xFF).to(torch.uint8)
+        return torch.stack((b0, b1, b2), dim=-1).contiguous()
+    # bits == 4: store 32-bit pattern in signed int32 via two's-complement wrap
+    signed = torch.where(packed >= (1 << 31), packed - (1 << 32), packed)
+    return signed.to(torch.int32)
+
+
+def unpack_codes(packed: torch.Tensor, bits: int) -> torch.Tensor:
+    """Unpack bit-packed codes back into int64 tensor of shape (..., 8) in {0..2^b-1}."""
+    if bits not in (2, 3, 4):
+        raise ValueError(f"Unsupported bits={bits}; expected 2, 3, or 4")
+    if bits == 2:
+        raw = packed.to(torch.int32).to(torch.int64) & 0xFFFF
+    elif bits == 3:
+        if packed.shape[-1] != 3:
+            raise ValueError(f"Expected last dim == 3 for 3-bit packed codes, got {packed.shape[-1]}")
+        b0 = packed[..., 0].to(torch.int64) & 0xFF
+        b1 = packed[..., 1].to(torch.int64) & 0xFF
+        b2 = packed[..., 2].to(torch.int64) & 0xFF
+        raw = b0 | (b1 << 8) | (b2 << 16)
+    else:
+        raw = packed.to(torch.int64) & 0xFFFFFFFF
+
+    mask = (1 << bits) - 1
+    lanes = [(raw >> (i * bits)) & mask for i in range(8)]
+    return torch.stack(lanes, dim=-1)
+
+
+def pack_e8_tensor(
+    w: torch.Tensor,
+    bits: int = 3,
+    group_size: int = 64,
+    seed: int = 0,
+    refine_scale: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, Tuple[int, ...], int]:
+    """Rotate, optionally MSE-refine, encode, and bit-pack tensor rows into E8 Voronoi codes.
+
+    Returns (packed_codes, dequant_scales_fp16, orig_shape, pad).
+    `dequant_scales_fp16` satisfies `w_rot_hat = decode(packed) * dequant_scales[..., None]`.
+    """
+    if group_size % 8 != 0:
+        raise ValueError(f"group_size must be a multiple of 8, got {group_size}")
+    if bits not in E8_VORONOI_SCALE:
+        raise ValueError(f"Unsupported bits={bits}; expected one of {sorted(E8_VORONOI_SCALE)}")
+
+    orig_shape = tuple(w.shape)
+    wp, pad = _pad_to_multiple(w.float(), group_size)
+    shape = wp.shape
+    xr = rht_forward(wp, block_size=group_size, seed=seed)
+
+    xg = xr.reshape(*shape[:-1], shape[-1] // group_size, group_size)
+    rms = xg.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+    s_base = E8_VORONOI_SCALE[bits] / rms
+
+    mults = SCALE_REFINE_MULTS if refine_scale else (1.0,)
+    best_codes: Optional[torch.Tensor] = None
+    best_deq_scale: Optional[torch.Tensor] = None
+    best_mse: Optional[torch.Tensor] = None
+
+    for m in mults:
+        s_cand = s_base / m
+        z8 = (xg * s_cand).reshape(*xg.shape[:-1], group_size // 8, 8)
+        codes8, q8 = encode_e8_voronoi_codes(z8, bits)
+        x_hat = q8.reshape(xg.shape) / s_cand
+        mse = (xg - x_hat).pow(2).mean(dim=-1, keepdim=True)
+        deq_scale = 1.0 / s_cand
+        if best_mse is None:
+            best_mse = mse
+            best_codes = codes8
+            best_deq_scale = deq_scale
+        else:
+            better = mse < best_mse
+            best_mse = torch.where(better, mse, best_mse)
+            best_codes = torch.where(better.unsqueeze(-1), codes8, best_codes)
+            best_deq_scale = torch.where(better, deq_scale, best_deq_scale)
+
+    assert best_codes is not None and best_deq_scale is not None
+    flat_codes = best_codes.reshape(*shape[:-1], shape[-1] // 8, 8)
+    packed = pack_codes(flat_codes, bits).contiguous()
+    scales_fp16 = best_deq_scale.squeeze(-1).to(torch.float16).contiguous()
+    return packed, scales_fp16, orig_shape, pad
+
+
+def unpack_e8_tensor(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    bits: int,
+    group_size: int,
+    orig_shape: Tuple[int, ...],
+    pad: int = 0,
+    seed: int = 0,
+    apply_rht_inverse: bool = True,
+    out_dtype: torch.dtype = torch.float16,
+) -> torch.Tensor:
+    """Decode bit-packed E8 Voronoi tensor back to float (optionally applying inverse RHT)."""
+    codes8 = unpack_codes(packed, bits)
+    q8 = decode_e8_voronoi_codes(codes8, bits)
+    padded_last = scales.shape[-1] * group_size
+    qg = q8.reshape(*scales.shape, group_size)
+    xg_hat = qg * scales.float().unsqueeze(-1)
+    out = xg_hat.reshape(*orig_shape[:-1], padded_last)
+    if apply_rht_inverse:
+        out = rht_inverse(out, block_size=group_size, seed=seed)
+        if pad:
+            out = out[..., :-pad]
+    return out.to(out_dtype)
+
+
+class PackedE8Linear(nn.Module):
+    """Drop-in replacement for nn.Linear storing real bit-packed E8 Voronoi weights.
+
+    Applies exact RHT activation folding: y = rht_forward(x) @ W_rot^T (+ bias),
+    so the weight matrix is never inverse-rotated during inference.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        packed_weight: torch.Tensor,
+        scales: torch.Tensor,
+        bits: int,
+        group_size: int,
+        seed: int = 0,
+        pad: int = 0,
+        bias: Optional[torch.Tensor] = None,
+    ) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.bits = bits
+        self.group_size = group_size
+        self.seed = seed
+        self.pad = pad
+        self.register_buffer("packed_weight", packed_weight.contiguous())
+        self.register_buffer("scales", scales.contiguous())
+        if bias is not None:
+            self.register_buffer("bias", bias.detach().to(torch.float16).contiguous())
+        else:
+            self.register_buffer("bias", None)
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        bits: int = 3,
+        group_size: int = 64,
+        seed: int = 0,
+        refine_scale: bool = True,
+    ) -> "PackedE8Linear":
+        with torch.no_grad():
+            packed, scales, _, pad = pack_e8_tensor(
+                linear.weight.data,
+                bits=bits,
+                group_size=group_size,
+                seed=seed,
+                refine_scale=refine_scale,
+            )
+            bias = linear.bias.data if linear.bias is not None else None
+        return cls(
+            in_features=linear.in_features,
+            out_features=linear.out_features,
+            packed_weight=packed,
+            scales=scales,
+            bits=bits,
+            group_size=group_size,
+            seed=seed,
+            pad=pad,
+            bias=bias,
+        )
+
+    def memory_bytes(self, include_bias: bool = True) -> int:
+        total = self.packed_weight.numel() * self.packed_weight.element_size()
+        total += self.scales.numel() * self.scales.element_size()
+        if include_bias and self.bias is not None:
+            total += self.bias.numel() * self.bias.element_size()
+        return total
+
+    def effective_bpp(self) -> float:
+        return 8.0 * self.memory_bytes(include_bias=False) / (self.out_features * self.in_features)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        xp = F.pad(x, (0, self.pad)) if self.pad else x
+        x_rot = rht_forward(xp, block_size=self.group_size, seed=self.seed)
+
+        if x_rot.is_cuda and triton_available():
+            m = x_rot.reshape(-1, x_rot.shape[-1]).shape[0]
+            if m <= 16:
+                out = e8_voronoi_gemv_triton(
+                    x_rot,
+                    self.packed_weight,
+                    self.scales,
+                    bits=self.bits,
+                    group_size=self.group_size,
+                    bias=self.bias,
+                )
+                return out.to(orig_dtype)
+            w_rot = e8_voronoi_dequant_triton(
+                self.packed_weight,
+                self.scales,
+                bits=self.bits,
+                group_size=self.group_size,
+                out_dtype=x_rot.dtype,
+            )
+            bias = self.bias.to(x_rot.dtype) if self.bias is not None else None
+            return F.linear(x_rot, w_rot, bias).to(orig_dtype)
+
+        w_rot = unpack_e8_tensor(
+            self.packed_weight,
+            self.scales,
+            bits=self.bits,
+            group_size=self.group_size,
+            orig_shape=(self.out_features, self.in_features),
+            pad=self.pad,
+            seed=self.seed,
+            apply_rht_inverse=False,
+            out_dtype=x_rot.dtype,
+        )
+        bias = self.bias.to(x_rot.dtype) if self.bias is not None else None
+        return F.linear(x_rot, w_rot, bias).to(orig_dtype)
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"bits={self.bits}, group_size={self.group_size}, bpp={self.effective_bpp():.2f}"
+        )
+
+
+def _set_submodule(root: nn.Module, name: str, new_mod: nn.Module) -> None:
+    parts = name.split(".")
+    parent = root
+    for p in parts[:-1]:
+        parent = getattr(parent, p)
+    setattr(parent, parts[-1], new_mod)
+
+
+def pack_model_linear_weights(
+    model: nn.Module,
+    bits: int = 3,
+    group_size: int = 64,
+    exclude: Sequence[str] = ("lm_head",),
+    seed: int = 42,
+    refine_scale: bool = True,
+) -> Dict[str, float]:
+    """Replace eligible nn.Linear layers in-place with real bit-packed PackedE8Linear."""
+    exclude_set = set(exclude)
+    targets = []
+    for idx, (name, mod) in enumerate(model.named_modules()):
+        if not isinstance(mod, nn.Linear):
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        if name in exclude_set or leaf in exclude_set:
+            continue
+        targets.append((idx, name, mod))
+
+    n_params = 0
+    fp16_bytes = 0
+    packed_bytes = 0
+    for idx, name, mod in targets:
+        n_el = mod.weight.numel()
+        n_params += n_el
+        fp16_bytes += n_el * 2 + (mod.bias.numel() * 2 if mod.bias is not None else 0)
+        packed_mod = PackedE8Linear.from_linear(
+            mod,
+            bits=bits,
+            group_size=group_size,
+            seed=seed + idx,
+            refine_scale=refine_scale,
+        )
+        packed_bytes += packed_mod.memory_bytes(include_bias=True)
+        _set_submodule(model, name, packed_mod)
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    fp16_mb = fp16_bytes / (1024.0 * 1024.0)
+    packed_mb = packed_bytes / (1024.0 * 1024.0)
+    ratio = (fp16_bytes / max(packed_bytes, 1)) if n_params else 1.0
+    eff_bpp = (8.0 * packed_bytes / max(n_params, 1)) if n_params else 16.0
+    return {
+        "n_layers": float(len(targets)),
+        "n_params": float(n_params),
+        "fp16_mb": round(fp16_mb, 2),
+        "packed_mb": round(packed_mb, 2),
+        "compression_ratio": round(ratio, 3),
+        "effective_bpp": round(eff_bpp, 3),
+    }
