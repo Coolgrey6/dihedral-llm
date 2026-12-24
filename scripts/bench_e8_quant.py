@@ -169,10 +169,18 @@ def _pick_device() -> torch.device:
     return torch.device("cpu")
 
 
+def _save_json(out_path: str, payload: Dict[str, object]) -> None:
+    out_dir = os.path.dirname(out_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+
+
 def _load_wikitext_chunks(tokenizer, max_tokens: int, seq_len: int) -> torch.Tensor:
     from datasets import load_dataset
 
-    ds = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
+    ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
     text = "\n\n".join(ds["text"])
     ids = tokenizer(text, return_tensors="pt")["input_ids"][0]
     ids = ids[: (min(len(ids), max_tokens) // seq_len) * seq_len]
@@ -232,33 +240,58 @@ def _eval_gsm8k(
     kv_bits: int = 2,
     group_size: int = 64,
     max_new_tokens: int = 256,
+    batch_size: int = 16,
 ) -> float:
+    if not problems:
+        return 0.0
     correct = 0
-    with torch.no_grad():
-        for prob in problems:
-            messages = [
-                {"role": "user", "content": prob["question"] + "\nPlease show your reasoning and end with the final number."}
-            ]
-            text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-            enc = tokenizer(text, return_tensors="pt")
-            inp = {k: v.to(device) for k, v in enc.items()}
-            gen_kwargs = dict(
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                pad_token_id=tokenizer.eos_token_id,
-                use_cache=True,
-            )
-            if kv_method is not None:
-                gen_kwargs["past_key_values"] = QuantizedKVCache(
-                    method=kv_method, bits=kv_bits, group_size=group_size, seed=42
+    orig_padding_side = tokenizer.padding_side
+    tokenizer.padding_side = "left"
+    gen_cfg = getattr(model, "generation_config", None)
+    saved_sampling = {}
+    if gen_cfg is not None:
+        for attr in ("temperature", "top_p", "top_k"):
+            if hasattr(gen_cfg, attr):
+                saved_sampling[attr] = getattr(gen_cfg, attr)
+                setattr(gen_cfg, attr, None)
+    try:
+        with torch.no_grad():
+            for start in range(0, len(problems), batch_size):
+                batch = problems[start : start + batch_size]
+                texts = [
+                    tokenizer.apply_chat_template(
+                        [{"role": "user", "content": p["question"] + "\nPlease show your reasoning and end with the final number."}],
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                    for p in batch
+                ]
+                enc = tokenizer(texts, return_tensors="pt", padding=True)
+                inp = {k: v.to(device) for k, v in enc.items()}
+                prompt_len = inp["input_ids"].shape[1]
+                gen_kwargs = dict(
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    pad_token_id=tokenizer.eos_token_id,
+                    use_cache=True,
                 )
-            out = model.generate(**inp, **gen_kwargs)
-            gen_text = tokenizer.decode(out[0][inp["input_ids"].shape[1]:], skip_special_tokens=True)
-            pred = _extract_number(gen_text)
-            gold = _extract_number(prob["answer"])
-            if pred is not None and gold is not None and abs(pred - gold) < 1e-4:
-                correct += 1
-    return 100.0 * correct / max(len(problems), 1)
+                if kv_method is not None:
+                    gen_kwargs["past_key_values"] = QuantizedKVCache(
+                        method=kv_method, bits=kv_bits, group_size=group_size, seed=42
+                    )
+                out = model.generate(**inp, **gen_kwargs)
+                for i, prob in enumerate(batch):
+                    gen_text = tokenizer.decode(out[i, prompt_len:], skip_special_tokens=True)
+                    pred = _extract_number(gen_text)
+                    gold = _extract_number(prob["answer"])
+                    if pred is not None and gold is not None and abs(pred - gold) < 1e-4:
+                        correct += 1
+    finally:
+        tokenizer.padding_side = orig_padding_side
+        if gen_cfg is not None:
+            for attr, val in saved_sampling.items():
+                setattr(gen_cfg, attr, val)
+    return 100.0 * correct / len(problems)
 
 
 def bench_kv(
@@ -269,29 +302,38 @@ def bench_kv(
     device: torch.device,
     bits_list: Sequence[int],
     group_size: int,
+    batch_size: int = 16,
+    out_path: Optional[str] = None,
+    payload: Optional[Dict[str, object]] = None,
 ) -> List[dict]:
-    print("\n## Qwen2.5 KV-Cache Quantization (group_size=%d)" % group_size)
-    print("| Bits | Method | WikiText-2 PPL | GSM8K Acc (n=%d) | Time |" % len(gsm_probs))
-    print("|---:|---|---:|---:|---:|")
-    rows = []
+    print("\n## Qwen2.5 KV-Cache Quantization (group_size=%d)" % group_size, flush=True)
+    print("| Bits | Method | WikiText-2 PPL | GSM8K Acc (n=%d) | Time |" % len(gsm_probs), flush=True)
+    print("|---:|---|---:|---:|---:|", flush=True)
+    rows: List[dict] = []
+    if payload is not None:
+        payload["kv"] = rows
 
     t0 = time.time()
     ppl_fp16 = _eval_wikitext_ppl(model, chunks, device, kv_method="fp16", group_size=group_size)
-    acc_fp16 = _eval_gsm8k(model, tokenizer, gsm_probs, device, kv_method="fp16", group_size=group_size)
+    acc_fp16 = _eval_gsm8k(model, tokenizer, gsm_probs, device, kv_method="fp16", group_size=group_size, batch_size=batch_size)
     dt = time.time() - t0
     row0 = {"bits": 16, "method": "fp16", "wikitext2_ppl": round(ppl_fp16, 4), "gsm8k_acc": round(acc_fp16, 2), "sec": round(dt, 1)}
     rows.append(row0)
-    print(f"| 16 | fp16 | {ppl_fp16:.3f} | {acc_fp16:.1f}% | {dt:.1f}s |")
+    print(f"| 16 | fp16 | {ppl_fp16:.3f} | {acc_fp16:.1f}% | {dt:.1f}s |", flush=True)
+    if out_path and payload is not None:
+        _save_json(out_path, payload)
 
     for b in bits_list:
         for m in METHODS:
             t0 = time.time()
             ppl = _eval_wikitext_ppl(model, chunks, device, kv_method=m, kv_bits=b, group_size=group_size)
-            acc = _eval_gsm8k(model, tokenizer, gsm_probs, device, kv_method=m, kv_bits=b, group_size=group_size)
+            acc = _eval_gsm8k(model, tokenizer, gsm_probs, device, kv_method=m, kv_bits=b, group_size=group_size, batch_size=batch_size)
             dt = time.time() - t0
             r = {"bits": b, "method": m, "wikitext2_ppl": round(ppl, 4), "gsm8k_acc": round(acc, 2), "sec": round(dt, 1)}
             rows.append(r)
-            print(f"| {b} | {m} | {ppl:.3f} | {acc:.1f}% | {dt:.1f}s |")
+            print(f"| {b} | {m} | {ppl:.3f} | {acc:.1f}% | {dt:.1f}s |", flush=True)
+            if out_path and payload is not None:
+                _save_json(out_path, payload)
     return rows
 
 
@@ -303,11 +345,16 @@ def bench_weights(
     device: torch.device,
     bits_list: Sequence[int],
     group_size: int,
+    batch_size: int = 16,
+    out_path: Optional[str] = None,
+    payload: Optional[Dict[str, object]] = None,
 ) -> List[dict]:
-    print("\n## Qwen2.5 Linear Weight Quantization (group_size=%d)" % group_size)
-    print("| Bits | Method | WikiText-2 PPL | GSM8K Acc (n=%d) | Time |" % len(gsm_probs))
-    print("|---:|---|---:|---:|---:|")
-    rows = []
+    print("\n## Qwen2.5 Linear Weight Quantization (group_size=%d)" % group_size, flush=True)
+    print("| Bits | Method | WikiText-2 PPL | GSM8K Acc (n=%d) | Time |" % len(gsm_probs), flush=True)
+    print("|---:|---|---:|---:|---:|", flush=True)
+    rows: List[dict] = []
+    if payload is not None:
+        payload["weights"] = rows
 
     fp16_backup = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
@@ -318,10 +365,12 @@ def bench_weights(
 
     t0 = time.time()
     ppl_fp16 = _eval_wikitext_ppl(model, chunks, device, kv_method=None)
-    acc_fp16 = _eval_gsm8k(model, tokenizer, gsm_probs, device, kv_method=None)
+    acc_fp16 = _eval_gsm8k(model, tokenizer, gsm_probs, device, kv_method=None, batch_size=batch_size)
     dt = time.time() - t0
     rows.append({"bits": 16, "method": "fp16", "wikitext2_ppl": round(ppl_fp16, 4), "gsm8k_acc": round(acc_fp16, 2), "sec": round(dt, 1)})
-    print(f"| 16 | fp16 | {ppl_fp16:.3f} | {acc_fp16:.1f}% | {dt:.1f}s |")
+    print(f"| 16 | fp16 | {ppl_fp16:.3f} | {acc_fp16:.1f}% | {dt:.1f}s |", flush=True)
+    if out_path and payload is not None:
+        _save_json(out_path, payload)
 
     for b in bits_list:
         for m in METHODS:
@@ -329,7 +378,7 @@ def bench_weights(
             t0 = time.time()
             n_layers, n_params = quantize_linear_weights(model, method=m, bits=b, group_size=group_size)
             ppl = _eval_wikitext_ppl(model, chunks, device, kv_method=None)
-            acc = _eval_gsm8k(model, tokenizer, gsm_probs, device, kv_method=None)
+            acc = _eval_gsm8k(model, tokenizer, gsm_probs, device, kv_method=None, batch_size=batch_size)
             dt = time.time() - t0
             r = {
                 "bits": b,
@@ -341,7 +390,9 @@ def bench_weights(
                 "sec": round(dt, 1),
             }
             rows.append(r)
-            print(f"| {b} | {m} | {ppl:.3f} | {acc:.1f}% | {dt:.1f}s |")
+            print(f"| {b} | {m} | {ppl:.3f} | {acc:.1f}% | {dt:.1f}s |", flush=True)
+            if out_path and payload is not None:
+                _save_json(out_path, payload)
     restore()
     return rows
 
@@ -356,6 +407,7 @@ def main() -> None:
     parser.add_argument("--wikitext-tokens", type=int, default=16384)
     parser.add_argument("--seq-len", type=int, default=512)
     parser.add_argument("--gsm8k-n", type=int, default=100)
+    parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--out", default="artifacts/e8_quant_results.json")
     args = parser.parse_args()
 
@@ -367,19 +419,22 @@ def main() -> None:
         "model": args.model,
         "bits": args.bits,
         "group_size": args.group_size,
+        "batch_size": args.batch_size,
     }
 
     if "synthetic" in modes:
         payload["synthetic"] = bench_synthetic(args.bits, args.group_size)
+        _save_json(args.out, payload)
     if "adapter" in modes:
         payload["adapter"] = bench_adapter([b for b in args.bits if b >= 2], args.group_size)
+        _save_json(args.out, payload)
 
     if "kv" in modes or "weights" in modes:
         from datasets import load_dataset
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         device = _pick_device()
-        print(f"\nLoading {args.model} on {device} (fp16)...")
+        print(f"\nLoading {args.model} on {device} (fp16)...", flush=True)
         tokenizer = AutoTokenizer.from_pretrained(args.model)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
@@ -391,16 +446,18 @@ def main() -> None:
         llm_bits = [b for b in args.bits if b >= 2]
 
         if "kv" in modes:
-            payload["kv"] = bench_kv(model, tokenizer, chunks, gsm_probs, device, llm_bits, args.group_size)
+            bench_kv(
+                model, tokenizer, chunks, gsm_probs, device, llm_bits, args.group_size,
+                batch_size=args.batch_size, out_path=args.out, payload=payload,
+            )
         if "weights" in modes:
-            payload["weights"] = bench_weights(model, tokenizer, chunks, gsm_probs, device, llm_bits, args.group_size)
+            bench_weights(
+                model, tokenizer, chunks, gsm_probs, device, llm_bits, args.group_size,
+                batch_size=args.batch_size, out_path=args.out, payload=payload,
+            )
 
-    out_dir = os.path.dirname(args.out)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-    print(f"\nSaved results to {args.out}")
+    _save_json(args.out, payload)
+    print(f"\nSaved results to {args.out}", flush=True)
 
 
 if __name__ == "__main__":
