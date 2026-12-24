@@ -169,6 +169,10 @@ def _pick_device() -> torch.device:
     return torch.device("cpu")
 
 
+def _ts() -> str:
+    return time.strftime("%H:%M:%S")
+
+
 def _save_json(out_path: str, payload: Dict[str, object]) -> None:
     out_dir = os.path.dirname(out_path)
     if out_dir:
@@ -241,9 +245,10 @@ def _eval_gsm8k(
     group_size: int = 64,
     max_new_tokens: int = 256,
     batch_size: int = 16,
-) -> float:
+    tag: str = "",
+) -> Optional[float]:
     if not problems:
-        return 0.0
+        return None
     correct = 0
     orig_padding_side = tokenizer.padding_side
     tokenizer.padding_side = "left"
@@ -254,9 +259,11 @@ def _eval_gsm8k(
             if hasattr(gen_cfg, attr):
                 saved_sampling[attr] = getattr(gen_cfg, attr)
                 setattr(gen_cfg, attr, None)
+    n_batches = (len(problems) + batch_size - 1) // batch_size
     try:
         with torch.no_grad():
-            for start in range(0, len(problems), batch_size):
+            for b_idx, start in enumerate(range(0, len(problems), batch_size), 1):
+                bt0 = time.time()
                 batch = problems[start : start + batch_size]
                 texts = [
                     tokenizer.apply_chat_template(
@@ -286,12 +293,21 @@ def _eval_gsm8k(
                     gold = _extract_number(prob["answer"])
                     if pred is not None and gold is not None and abs(pred - gold) < 1e-4:
                         correct += 1
+                print(
+                    f"  [{_ts()}] {tag} GSM8K batch {b_idx}/{n_batches} done in {time.time() - bt0:.1f}s "
+                    f"(running {correct}/{start + len(batch)})",
+                    flush=True,
+                )
     finally:
         tokenizer.padding_side = orig_padding_side
         if gen_cfg is not None:
             for attr, val in saved_sampling.items():
                 setattr(gen_cfg, attr, val)
     return 100.0 * correct / len(problems)
+
+
+def _fmt_acc(acc: Optional[float]) -> str:
+    return "—" if acc is None else f"{acc:.1f}%"
 
 
 def bench_kv(
@@ -306,32 +322,43 @@ def bench_kv(
     out_path: Optional[str] = None,
     payload: Optional[Dict[str, object]] = None,
 ) -> List[dict]:
-    print("\n## Qwen2.5 KV-Cache Quantization (group_size=%d)" % group_size, flush=True)
-    print("| Bits | Method | WikiText-2 PPL | GSM8K Acc (n=%d) | Time |" % len(gsm_probs), flush=True)
-    print("|---:|---|---:|---:|---:|", flush=True)
+    print("\n## [%s] Qwen2.5 KV-Cache Quantization (group_size=%d)" % (_ts(), group_size), flush=True)
     rows: List[dict] = []
     if payload is not None:
         payload["kv"] = rows
 
-    t0 = time.time()
-    ppl_fp16 = _eval_wikitext_ppl(model, chunks, device, kv_method="fp16", group_size=group_size)
-    acc_fp16 = _eval_gsm8k(model, tokenizer, gsm_probs, device, kv_method="fp16", group_size=group_size, batch_size=batch_size)
-    dt = time.time() - t0
-    row0 = {"bits": 16, "method": "fp16", "wikitext2_ppl": round(ppl_fp16, 4), "gsm8k_acc": round(acc_fp16, 2), "sec": round(dt, 1)}
-    rows.append(row0)
-    print(f"| 16 | fp16 | {ppl_fp16:.3f} | {acc_fp16:.1f}% | {dt:.1f}s |", flush=True)
-    if out_path and payload is not None:
-        _save_json(out_path, payload)
+    # Pass 1: Fast WikiText-2 PPL table first so numbers appear immediately
+    print("\n### KV-Cache WikiText-2 PPL", flush=True)
+    print("| Bits | Method | WikiText-2 PPL | Time |", flush=True)
+    print("|---:|---|---:|---:|", flush=True)
+    configs = [(16, "fp16")] + [(b, m) for b in bits_list for m in METHODS]
+    row_by_key: Dict[tuple, dict] = {}
+    for b, m in configs:
+        t0 = time.time()
+        ppl = _eval_wikitext_ppl(model, chunks, device, kv_method=m, kv_bits=b, group_size=group_size)
+        dt = time.time() - t0
+        r = {"bits": b, "method": m, "wikitext2_ppl": round(ppl, 4), "gsm8k_acc": None, "ppl_sec": round(dt, 1)}
+        rows.append(r)
+        row_by_key[(b, m)] = r
+        print(f"| {b} | {m} | {ppl:.3f} | {dt:.1f}s |", flush=True)
+        if out_path and payload is not None:
+            _save_json(out_path, payload)
 
-    for b in bits_list:
-        for m in METHODS:
+    # Pass 2: Batched GSM8K accuracy (if enabled)
+    if gsm_probs:
+        print("\n### KV-Cache GSM8K Acc (n=%d)" % len(gsm_probs), flush=True)
+        for b, m in configs:
             t0 = time.time()
-            ppl = _eval_wikitext_ppl(model, chunks, device, kv_method=m, kv_bits=b, group_size=group_size)
-            acc = _eval_gsm8k(model, tokenizer, gsm_probs, device, kv_method=m, kv_bits=b, group_size=group_size, batch_size=batch_size)
+            acc = _eval_gsm8k(
+                model, tokenizer, gsm_probs, device,
+                kv_method=m, kv_bits=b, group_size=group_size,
+                batch_size=batch_size, tag=f"kv {m} {b}b",
+            )
             dt = time.time() - t0
-            r = {"bits": b, "method": m, "wikitext2_ppl": round(ppl, 4), "gsm8k_acc": round(acc, 2), "sec": round(dt, 1)}
-            rows.append(r)
-            print(f"| {b} | {m} | {ppl:.3f} | {acc:.1f}% | {dt:.1f}s |", flush=True)
+            r = row_by_key[(b, m)]
+            r["gsm8k_acc"] = None if acc is None else round(acc, 2)
+            r["gsm8k_sec"] = round(dt, 1)
+            print(f"=> [{_ts()}] kv {b}b {m}: PPL={r['wikitext2_ppl']:.3f} GSM8K={_fmt_acc(acc)} ({dt:.1f}s)", flush=True)
             if out_path and payload is not None:
                 _save_json(out_path, payload)
     return rows
@@ -349,9 +376,7 @@ def bench_weights(
     out_path: Optional[str] = None,
     payload: Optional[Dict[str, object]] = None,
 ) -> List[dict]:
-    print("\n## Qwen2.5 Linear Weight Quantization (group_size=%d)" % group_size, flush=True)
-    print("| Bits | Method | WikiText-2 PPL | GSM8K Acc (n=%d) | Time |" % len(gsm_probs), flush=True)
-    print("|---:|---|---:|---:|---:|", flush=True)
+    print("\n## [%s] Qwen2.5 Linear Weight Quantization (group_size=%d)" % (_ts(), group_size), flush=True)
     rows: List[dict] = []
     if payload is not None:
         payload["weights"] = rows
@@ -363,34 +388,51 @@ def bench_weights(
             model.load_state_dict(fp16_backup)
             model.to(device)
 
-    t0 = time.time()
-    ppl_fp16 = _eval_wikitext_ppl(model, chunks, device, kv_method=None)
-    acc_fp16 = _eval_gsm8k(model, tokenizer, gsm_probs, device, kv_method=None, batch_size=batch_size)
-    dt = time.time() - t0
-    rows.append({"bits": 16, "method": "fp16", "wikitext2_ppl": round(ppl_fp16, 4), "gsm8k_acc": round(acc_fp16, 2), "sec": round(dt, 1)})
-    print(f"| 16 | fp16 | {ppl_fp16:.3f} | {acc_fp16:.1f}% | {dt:.1f}s |", flush=True)
-    if out_path and payload is not None:
-        _save_json(out_path, payload)
+    configs = [(16, "fp16")] + [(b, m) for b in bits_list for m in METHODS]
+    row_by_key: Dict[tuple, dict] = {}
 
-    for b in bits_list:
-        for m in METHODS:
+    # Pass 1: Fast WikiText-2 PPL table first
+    print("\n### Weights WikiText-2 PPL", flush=True)
+    print("| Bits | Method | WikiText-2 PPL | Time |", flush=True)
+    print("|---:|---|---:|---:|", flush=True)
+    for b, m in configs:
+        if m != "fp16":
+            restore()
+        t0 = time.time()
+        n_layers, n_params = quantize_linear_weights(model, method=m, bits=b, group_size=group_size)
+        ppl = _eval_wikitext_ppl(model, chunks, device, kv_method=None)
+        dt = time.time() - t0
+        r = {
+            "bits": b,
+            "method": m,
+            "wikitext2_ppl": round(ppl, 4),
+            "gsm8k_acc": None,
+            "n_layers": n_layers,
+            "n_params": n_params,
+            "ppl_sec": round(dt, 1),
+        }
+        rows.append(r)
+        row_by_key[(b, m)] = r
+        print(f"| {b} | {m} | {ppl:.3f} | {dt:.1f}s |", flush=True)
+        if out_path and payload is not None:
+            _save_json(out_path, payload)
+
+    # Pass 2: Batched GSM8K accuracy (if enabled)
+    if gsm_probs:
+        print("\n### Weights GSM8K Acc (n=%d)" % len(gsm_probs), flush=True)
+        for b, m in configs:
             restore()
             t0 = time.time()
-            n_layers, n_params = quantize_linear_weights(model, method=m, bits=b, group_size=group_size)
-            ppl = _eval_wikitext_ppl(model, chunks, device, kv_method=None)
-            acc = _eval_gsm8k(model, tokenizer, gsm_probs, device, kv_method=None, batch_size=batch_size)
+            quantize_linear_weights(model, method=m, bits=b, group_size=group_size)
+            acc = _eval_gsm8k(
+                model, tokenizer, gsm_probs, device,
+                kv_method=None, batch_size=batch_size, tag=f"w {m} {b}b",
+            )
             dt = time.time() - t0
-            r = {
-                "bits": b,
-                "method": m,
-                "wikitext2_ppl": round(ppl, 4),
-                "gsm8k_acc": round(acc, 2),
-                "n_layers": n_layers,
-                "n_params": n_params,
-                "sec": round(dt, 1),
-            }
-            rows.append(r)
-            print(f"| {b} | {m} | {ppl:.3f} | {acc:.1f}% | {dt:.1f}s |", flush=True)
+            r = row_by_key[(b, m)]
+            r["gsm8k_acc"] = None if acc is None else round(acc, 2)
+            r["gsm8k_sec"] = round(dt, 1)
+            print(f"=> [{_ts()}] w {b}b {m}: PPL={r['wikitext2_ppl']:.3f} GSM8K={_fmt_acc(acc)} ({dt:.1f}s)", flush=True)
             if out_path and payload is not None:
                 _save_json(out_path, payload)
     restore()
@@ -406,7 +448,8 @@ def main() -> None:
     parser.add_argument("--group-size", type=int, default=64)
     parser.add_argument("--wikitext-tokens", type=int, default=16384)
     parser.add_argument("--seq-len", type=int, default=512)
-    parser.add_argument("--gsm8k-n", type=int, default=100)
+    parser.add_argument("--gsm8k-n", type=int, default=50)
+    parser.add_argument("--skip-gsm8k", action="store_true", help="only run fast WikiText-2 PPL evals")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--out", default="artifacts/e8_quant_results.json")
     args = parser.parse_args()
@@ -420,6 +463,7 @@ def main() -> None:
         "bits": args.bits,
         "group_size": args.group_size,
         "batch_size": args.batch_size,
+        "gsm8k_n": 0 if args.skip_gsm8k else args.gsm8k_n,
     }
 
     if "synthetic" in modes:
@@ -434,30 +478,38 @@ def main() -> None:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         device = _pick_device()
-        print(f"\nLoading {args.model} on {device} (fp16)...", flush=True)
+        print(f"\n[{_ts()}] Loading model {args.model} on {device} (fp16)...", flush=True)
         tokenizer = AutoTokenizer.from_pretrained(args.model)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float16).to(device)
         model.eval()
 
+        print(f"[{_ts()}] Loading Salesforce/wikitext (wikitext-2-raw-v1 test)...", flush=True)
         chunks = _load_wikitext_chunks(tokenizer, args.wikitext_tokens, args.seq_len)
-        gsm_probs = list(load_dataset("openai/gsm8k", "main", split="test").select(range(args.gsm8k_n)))
+        print(f"[{_ts()}] Loaded {chunks.shape[0]} chunks of length {chunks.shape[1]}", flush=True)
+
+        gsm_probs: List[dict] = []
+        if not args.skip_gsm8k and args.gsm8k_n > 0:
+            print(f"[{_ts()}] Loading openai/gsm8k (first {args.gsm8k_n} test problems)...", flush=True)
+            gsm_probs = list(load_dataset("openai/gsm8k", "main", split="test").select(range(args.gsm8k_n)))
+
         llm_bits = [b for b in args.bits if b >= 2]
 
-        if "kv" in modes:
-            bench_kv(
-                model, tokenizer, chunks, gsm_probs, device, llm_bits, args.group_size,
-                batch_size=args.batch_size, out_path=args.out, payload=payload,
-            )
+        # Run weights first (quantizes once per config, very fast), then KV-cache
         if "weights" in modes:
             bench_weights(
                 model, tokenizer, chunks, gsm_probs, device, llm_bits, args.group_size,
                 batch_size=args.batch_size, out_path=args.out, payload=payload,
             )
+        if "kv" in modes:
+            bench_kv(
+                model, tokenizer, chunks, gsm_probs, device, llm_bits, args.group_size,
+                batch_size=args.batch_size, out_path=args.out, payload=payload,
+            )
 
     _save_json(args.out, payload)
-    print(f"\nSaved results to {args.out}", flush=True)
+    print(f"\n[{_ts()}] Saved results to {args.out}", flush=True)
 
 
 if __name__ == "__main__":

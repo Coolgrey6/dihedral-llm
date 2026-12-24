@@ -49,6 +49,7 @@ E8_OPT_SCALE: Dict[int, float] = {
 }
 
 _SIGN_CACHE: Dict[Tuple[int, int, str, torch.dtype], torch.Tensor] = {}
+_RHT_MAT_CACHE: Dict[Tuple[int, int, str, torch.dtype], Tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def sigma3(n: int) -> int:
@@ -93,7 +94,7 @@ def e8_ball_kmax(bits: int) -> int:
 def nearest_d8(x: torch.Tensor) -> torch.Tensor:
     """Exact Conway-Sloane O(8) nearest point in D8 = {q in Z^8 : sum(q) even}.
 
-    Operates on the last dimension (must equal 8) in float32.
+    Branchless (zero CPU-GPU sync stalls), operates on the last dimension (== 8) in float32.
     """
     if x.shape[-1] != 8:
         raise ValueError(f"nearest_d8 expects last dim == 8, got {x.shape[-1]}")
@@ -103,15 +104,14 @@ def nearest_d8(x: torch.Tensor) -> torch.Tensor:
     parity = torch.remainder(r.sum(dim=-1), 2.0)  # 0 or 1 (float)
     odd_mask = parity > 0.5
 
-    if odd_mask.any():
-        diff = xf - r
-        # Index of coordinate with largest rounding error |x_i - r_i|
-        idx = torch.argmax(diff.abs(), dim=-1, keepdim=True)
-        # Step toward x_i; if tie/exact zero, step +1 or -1 (either flips parity)
-        step = torch.where(diff.gather(-1, idx) >= 0.0, 1.0, -1.0)
-        delta = torch.zeros_like(r)
-        delta.scatter_(-1, idx, step)
-        r = torch.where(odd_mask.unsqueeze(-1), r + delta, r)
+    diff = xf - r
+    # Index of coordinate with largest rounding error |x_i - r_i|
+    idx = torch.argmax(diff.abs(), dim=-1, keepdim=True)
+    # Step toward x_i; if tie/exact zero, step +1 or -1 (either flips parity)
+    step = torch.where(diff.gather(-1, idx) >= 0.0, 1.0, -1.0)
+    delta = torch.zeros_like(r)
+    delta.scatter_(-1, idx, step)
+    r = torch.where(odd_mask.unsqueeze(-1), r + delta, r)
     return r.to(orig_dtype)
 
 
@@ -133,7 +133,10 @@ def nearest_e8(x: torch.Tensor) -> torch.Tensor:
 
 
 def nearest_e8_ball(x: torch.Tensor, k_max: int) -> torch.Tensor:
-    """Snap 8D vectors to E8 lattice points strictly inside ||q||^2 <= 2 * k_max."""
+    """Snap 8D vectors to E8 lattice points strictly inside ||q||^2 <= 2 * k_max.
+
+    Branchless fixed-schedule radial shrink (zero CPU-GPU sync stalls).
+    """
     if x.shape[-1] != 8:
         raise ValueError(f"nearest_e8_ball expects last dim == 8, got {x.shape[-1]}")
     orig_dtype = x.dtype
@@ -143,21 +146,14 @@ def nearest_e8_ball(x: torch.Tensor, k_max: int) -> torch.Tensor:
 
     q = nearest_e8(xf)
     bad = q.pow(2).sum(dim=-1) > (max_sq + 1e-3)
-    if bad.any():
-        shrink = 0.999
-        for _ in range(12):
-            if not bad.any():
-                break
-            x_bad = xf[bad]
-            norms = x_bad.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-            target_r = torch.minimum(norms, torch.full_like(norms, max_r * shrink))
-            q_bad = nearest_e8(x_bad * (target_r / norms))
-            q[bad] = q_bad
-            bad = q.pow(2).sum(dim=-1) > (max_sq + 1e-3)
-            shrink *= 0.97
-        if bad.any():
-            # Guaranteed fallback: zero vector is always in E8 with ||0||^2 = 0 <= 2 * k_max
-            q[bad] = 0.0
+    norms = xf.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    for shrink in (0.995, 0.96, 0.90, 0.80):
+        target_r = torch.minimum(norms, torch.full_like(norms, max_r * shrink))
+        q_cand = nearest_e8(xf * (target_r / norms))
+        q = torch.where(bad.unsqueeze(-1), q_cand, q)
+        bad = q.pow(2).sum(dim=-1) > (max_sq + 1e-3)
+    # Guaranteed fallback: zero vector is always in E8 with ||0||^2 = 0 <= 2 * k_max
+    q = torch.where(bad.unsqueeze(-1), torch.zeros_like(q), q)
     return q.to(orig_dtype)
 
 
@@ -193,27 +189,48 @@ def _get_rht_signs(block_size: int, seed: int, device: torch.device, dtype: torc
     return t
 
 
+def _get_rht_matrix(
+    block_size: int, seed: int, device: torch.device, dtype: torch.dtype
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Build and cache orthonormal Q = diag(signs) @ H and Q.T (Q @ Q.T = I)."""
+    key = (block_size, seed, str(device), dtype)
+    cached = _RHT_MAT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if block_size < 1 or (block_size & (block_size - 1)) != 0:
+        raise ValueError(f"block_size must be a power of 2, got {block_size}")
+    h = torch.tensor([[1.0]], dtype=torch.float32)
+    while h.shape[0] < block_size:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    h = h * (1.0 / math.sqrt(block_size))
+    signs = _get_rht_signs(block_size, seed, torch.device("cpu"), torch.float32)
+    q = (signs.unsqueeze(1) * h).to(device=device, dtype=dtype).contiguous()
+    q_t = q.transpose(0, 1).contiguous()
+    _RHT_MAT_CACHE[key] = (q, q_t)
+    return q, q_t
+
+
 def rht_forward(x: torch.Tensor, block_size: int = 64, seed: int = 0) -> torch.Tensor:
-    """Apply blockwise Randomized Walsh-Hadamard Transform (orthogonal, norm-preserving)."""
+    """Apply blockwise Randomized Walsh-Hadamard Transform via cached matmul (orthogonal)."""
     if x.shape[-1] % block_size != 0:
         raise ValueError(f"Last dim {x.shape[-1]} must be divisible by block_size {block_size}")
     orig_shape = x.shape
     orig_dtype = x.dtype
-    signs = _get_rht_signs(block_size, seed, x.device, torch.float32)
+    q, _ = _get_rht_matrix(block_size, seed, x.device, torch.float32)
     xb = x.float().reshape(*orig_shape[:-1], orig_shape[-1] // block_size, block_size)
-    yb = fwht(xb * signs)
+    yb = torch.matmul(xb, q)
     return yb.reshape(orig_shape).to(orig_dtype)
 
 
 def rht_inverse(x: torch.Tensor, block_size: int = 64, seed: int = 0) -> torch.Tensor:
-    """Exact inverse of rht_forward (since H = H^T = H^-1 and signs are +/-1)."""
+    """Exact inverse of rht_forward via cached Q.T matmul."""
     if x.shape[-1] % block_size != 0:
         raise ValueError(f"Last dim {x.shape[-1]} must be divisible by block_size {block_size}")
     orig_shape = x.shape
     orig_dtype = x.dtype
-    signs = _get_rht_signs(block_size, seed, x.device, torch.float32)
+    _, q_t = _get_rht_matrix(block_size, seed, x.device, torch.float32)
     xb = x.float().reshape(*orig_shape[:-1], orig_shape[-1] // block_size, block_size)
-    yb = fwht(xb) * signs
+    yb = torch.matmul(xb, q_t)
     return yb.reshape(orig_shape).to(orig_dtype)
 
 
