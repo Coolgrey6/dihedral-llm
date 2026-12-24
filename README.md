@@ -106,6 +106,7 @@ Compare only matched runs: same tokenizer, width, depth, steps, and data.
 | `notebooks/kaggle_train.ipynb` | Kaggle P100 / dual T4, weekly quota |
 | `notebooks/geometry_explorer.ipynb` | Recompute the census |
 | `notebooks/eval_compare.ipynb` | Read history and eval JSON |
+| `notebooks/kaggle_e8_quant_bench.ipynb` | Fast $O(8)$ E₈ weight & KIVI KV-cache quantization (`Qwen2.5-1.5B` & `3B`) |
 
 ## Website
 
@@ -153,6 +154,21 @@ A successful free-GPU result is a matched TinyStories demonstration: better samp
 ## License
 
 AGPL-3.0-or-later. See [`LICENSE`](LICENSE) and [`docs/LICENSING.md`](docs/LICENSING.md).
+
+## Fast $O(8)$ E₈ Quantization (Weights & KIVI KV-Cache)
+
+Branchless Conway–Sloane $O(8)$ E₈ nearest-lattice-point decoder with strict E₈ theta-series bit caps (`||q||^2 <= 2K(b)`) and Randomized Walsh-Hadamard rotation (`RHT`), tested calibration-free on `Qwen2.5-1.5B-Instruct` and `Qwen2.5-3B-Instruct`:
+
+- **1.5B KIVI KV-cache (2-bit):** `10.994` PPL / `30.5%` GSM8K vs `13.090` / `21.5%` (`rot_scalar`) and `44.995` / `1.0%` (`scalar`)
+- **1.5B KIVI KV-cache (3-bit):** `9.065` PPL / `40.0%` GSM8K — beats 4-bit KIVI `scalar` (`9.154` / `38.5%`)
+- **1.5B Weights (3-bit, `n=200`):** `16.151` PPL / `29.5%` GSM8K vs `18.707` / `27.0%` (`rot_scalar`) and `68.721` / `0.5%` (`scalar`)
+- **3B Weights (3-bit PPL):** `18.754` vs `113.659` (`rot_scalar`) and `119,691.0` (`scalar`) · **4-bit PPL:** `11.298` (−57.2% excess PPL vs `rot_scalar`)
+
+```bash
+python scripts/bench_e8_quant.py --mode synthetic adapter
+python scripts/bench_e8_quant.py --mode weights --model Qwen/Qwen2.5-1.5B-Instruct --bits 2 3 4 --refine-scale --gsm8k-n 200
+python scripts/bench_e8_quant.py --mode kv --model Qwen/Qwen2.5-1.5B-Instruct --bits 2 3 4 --kv-layout per_channel --k-group-size 32 --sink-tokens 4 --gsm8k-n 200
+```
 
 ## Quickstart (Drop-In E₈ Adapter)
 

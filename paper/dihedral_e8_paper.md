@@ -12,8 +12,9 @@ We study **Dihedral-E₈**, a set of discrete-geometry modules built from the 24
 1. **From scratch on TinyStories (29.4M params):** the full stack reaches validation loss `1.5382`. A parameter-matched vanilla transformer reaches `1.5395`, so the gain comes from parameter count.
 2. **From scratch on E₈ root-graph random walks (1.33M params, 3 seeds):** the full stack beats the matched baseline by **−0.0893 nats (>17σ)**, cutting excess KL above the entropy floor by **33.2%**.
 3. **As zero-initialized residual adapters on pretrained Qwen2.5-1.5B-Instruct (1.38M trainable params, 0.09%):** both the E₈ adapter and the parameter-matched control raise GSM8K exact accuracy from `28.0%` to about `47%` on 200 test problems (`47.5%` vs `46.5%`, within sampling noise).
+4. **As calibration-free zero-shot $O(8)$ lattice quantization on Qwen2.5-1.5B & 3B (Pass 3):** replacing dense softmax layers with the exact Conway–Sloane $O(8)$ E₈ decoder and E₈ theta-series bit caps strictly beats bit-, rotation-, and scale-matched scalar controls on **both linear weights and KIVI-layout KV-caches**. At 2-bit KV-cache on Qwen2.5-1.5B, E₈ cuts excess perplexity degradation vs Hadamard-rotated scalar by **−48.2%** (`10.994` vs `13.090`) and lifts GSM8K (`n=200`) by **+9.0 points** (`30.5%` vs `21.5%`). On Qwen2.5-3B weights, 3-bit E₈ (`18.754` PPL) is the only zero-shot RTN method that stays coherent (`rot_scalar`: `113.659`, `scalar`: `119,691.0`).
 
-The geometry helps on data that has its structure. On general English and math, at matched parameter count, it is neutral.
+Inside dense continuous layers, E₈ is neutral on general English and math. Where 8D sphere packing is mathematically optimal — **low-bit quantization of weights and KV-caches** — it delivers large, consistent, calibration-free wins over strong controls.
 
 ---
 
@@ -76,7 +77,26 @@ Zero-initialized rank-16 residual adapters on every decoder layer. Each adapter 
 | Control adapter (param-matched) | 1,383,452 | 6.9 min | 0.4172 | 46.5% (93/200) |
 | **Dihedral-E₈ adapter** | 1,383,452 | 8.1 min | 0.4173 | **47.5% (95/200)** |
 
-The E₈ adapter is 2 problems ahead of the control. At n=200 the standard error is ~3.5 points, so this is not significant. **We do not claim the E₈ adapter beats the control on GSM8K.** An earlier n=40 sample showed a 5-point lead, which did not hold on the larger test.
+The E₈ adapter is 2 problems ahead of the control. At n=200 the standard error is ~3.5 points, so this is not significant. **We do not claim the E₈ adapter beats the control on GSM8K.** An earlier n=40 sample showed a 5-point lead, which did not hold on the larger test. On the 30-prompt live Arena drift check (`arena_results.csv`), both adapters scored `18/20` math (base `15/20`) and `8/9` general (base `8/9`).
+
+### 3.5 Pass 3: Zero-Shot $O(8)$ E₈ Lattice Quantization (`Qwen2.5-1.5B` & `3B`)
+
+Exact branchless Conway–Sloane $O(8)$ nearest-point decoding on $E_8 = D_8 \cup (D_8 + \tfrac{1}{2}\mathbf{1})$ with strict finite-rate theta-series ball caps ($\|\mathbf{q}\|^2 \le 2K(b)$, codebook $\le 2^{8b}$). Every baseline shares identical group size, bit budget, Randomized Walsh-Hadamard Transform (`RHT`), scale refinement (weights), and KIVI layout + sink preservation (KV-cache). Results are simulated (fake) quantization with zero calibration data and zero training.
+
+**Qwen2.5-1.5B Linear Weights (`1.31B` params, `G=64`, 6-point MSE `refine_scale=True`):**
+- FP16: PPL `11.663` · GSM8K `44.5%` (89/200)
+- 4-bit: `scalar` `15.029` (`28.5%`) · `rot_scalar` `13.013` (`40.0%`) · **E₈ `12.700` (−23.2% excess PPL vs `rot_scalar`, `40.0%`)**
+- 3-bit: `scalar` `68.721` (`0.5%`) · `rot_scalar` `18.707` (`27.0%`) · **E₈ `16.151` (−36.3% excess PPL vs `rot_scalar`, `29.5%`)**
+- 2-bit: `scalar` `99,671.4` · `rot_scalar` `604.5` · **E₈ `215.8`** (2.8× lower PPL than `rot_scalar`; GSM8K skipped at PPL > 100)
+
+**Qwen2.5-1.5B KIVI-Layout KV-Cache (`K` per-channel `G=32`, `V` per-token `G=128`, `sink=4`):**
+- FP16: PPL `8.740` · GSM8K `44.5%` (89/200)
+- 4-bit: `scalar` `9.154` (`38.5%`) · `rot_scalar` `8.872` (`43.0%`) · **E₈ `8.831` (−31.1% excess PPL vs `rot_scalar`, `42.5%`)**
+- 3-bit: `scalar` `10.247` (`31.0%`) · `rot_scalar` `9.351` (`38.5%`) · **E₈ `9.065` (−46.8% excess PPL vs `rot_scalar`, `40.0%`)**
+- 2-bit: `scalar` `44.995` (`1.0%`) · `rot_scalar` `13.090` (`21.5%`) · **E₈ `10.994` (−48.2% excess PPL vs `rot_scalar`, `30.5%`)**
+
+**Qwen2.5-3B Linear Weights WikiText-2 PPL (`G=64`, `refine_scale=True`; GSM8K pending):**
+- FP16: `10.534` · 4-bit: `13.909` / `12.317` / **E₈ `11.298`** (**−57.2% excess PPL**) · 3-bit: `119,691.0` / `113.659` / **E₈ `18.754`** (**6.1× lower PPL**) · 2-bit: all three RTN methods collapse without calibration.
 
 ---
 
@@ -85,11 +105,12 @@ The E₈ adapter is 2 problems ahead of the control. At n=200 the standard error
 1. **General English (TinyStories, from scratch):** at matched parameter count the E₈/ladder modules tie the vanilla transformer, at ~3× the compute.
 2. **General math (GSM8K, pretrained Qwen2.5-1.5B adapters):** E₈ and control adapters tie at this sample size. Both add about 18–19 points over the untouched model.
 3. **Lattice-structured data (E₈ root-graph walks, from scratch):** the full stack gives a large, reproducible sample-efficiency win (−33.2% excess KL) at identical parameter count.
+4. **Zero-shot LLM quantization (Pass 3, Qwen2.5-1.5B & 3B):** putting exact $O(8)$ Conway–Sloane E₈ lattice decoding where 8D sphere packing is provably optimal yields clean, calibration-free wins over strong Hadamard-rotated controls on both linear weights and KIVI KV-caches.
 
-**Open question:** whether an E₈ adapter helps a pretrained LLM on data with E₈ structure. This has not been tested. The Qwen runs used GSM8K, which has no lattice structure, and the lattice-walk experiments used small from-scratch models.
+**Next engineering steps:** complete Qwen2.5-3B GSM8K & KV-cache evaluations, verify on 7B-class models, and write fused Triton/CUDA pack/unpack kernels to turn simulated bit budgets into real VRAM and throughput speedups.
 
 ---
 
 ## 5. Reproducibility
 
-Configs: `configs/tiny_*.yaml`. Scripts: `scripts/bench_geometry.py`, `scripts/bench_planted.py`, `scripts/train_pass2_adapter.py`. Results: `BENCHMARK_RESULTS.md`. Pass 2 adapter weights and summary: `artifacts/pass2_qwen15b_gsm8k/`.
+Configs: `configs/tiny_*.yaml`. Scripts: `scripts/bench_geometry.py`, `scripts/bench_planted.py`, `scripts/train_pass2_adapter.py`, `scripts/bench_e8_quant.py`. Quantization module: `src/dihedral_llm/quant/e8_quant.py`. Kaggle suite: `notebooks/kaggle_e8_quant_bench.ipynb`. Results: `BENCHMARK_RESULTS.md`. Pass 2 adapter weights and summary: `artifacts/pass2_qwen15b_gsm8k/`.

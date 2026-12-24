@@ -83,3 +83,74 @@ Zero-initialized residual adapters (`rank=16`, **1,383,452 trainable params = 0.
 - **Larger test (`n=200` GSM8K test problems, greedy decoding):** Untouched base `28.0%` (56/200), Control adapter `46.5%` (93/200), Dihedral-E₈ adapter `47.5%` (95/200).
 - Both adapters improve exact accuracy by about 18–19 points over the untouched base. The Dihedral-E₈ adapter is 2 problems ahead of the control, which is well inside the sampling noise at n=200 (standard error ≈ 3.5 points). **We cannot claim the E₈ adapter beats the parameter-matched control on GSM8K.**
 - The earlier `n=40` lead (`40.0%` vs `35.0%`) did not hold up on the larger sample and should not be cited as a result.
+- **Completed 30-prompt live Arena drift check (`arena_results.csv`, single-model HF Space `36f0df67`, greedy decoding):**
+  - Math (`n=20`): Base `15/20` (75.0%) · Control `18/20` (90.0%) · E₈ `18/20` (90.0%)
+  - General (`n=9`): Base `8/9` (88.9%) · Control `8/9` (88.9%) · E₈ `8/9` (88.9%)
+  - Overall (`n=29`): Base `23/29` (79.3%) · Control `26/29` (89.7%) · E₈ `26/29` (89.7%). Unscored `g10` (photosynthesis) was coherent across all three; Control and E₈ outputs were identical on `18/30` prompts. This small set is a sanity/drift check, not a replacement for the `n=200` GSM8K benchmark.
+
+## 6. Pass 3: Fast $O(8)$ E₈ Lattice Quantization (Zero-Shot, Calibration-Free)
+
+Implements exact branchless Conway–Sloane $O(8)$ nearest-lattice-point decoding on $E_8 = D_8 \cup (D_8 + \tfrac{1}{2}\mathbf{1})$ with strict finite-rate E₈ theta-series ball caps ($\|\mathbf{q}\|^2 \le 2K(b)$ so codebook size $\le 2^{8b}$), paired with a Randomized Walsh-Hadamard Transform (`RHT`). All controls share identical group sizes, bit budgets, rotation, scale refinement (for weights), and KIVI layout + sink preservation (for KV-cache):
+- `scalar`: Gaussian-optimal mid-riser symmetric uniform INT quantization
+- `rot_scalar`: **same** `RHT` + Gaussian-optimal scalar quantization (isolates pure E₈ lattice gain from rotation)
+- `e8`: **same** `RHT` + exact $O(8)$ spherical-ball E₈ lattice quantization
+
+> **Scope note:** All LLM results below are **simulated (fake) quantization** with zero training and zero calibration data. End-to-end VRAM/latency savings would require fused pack/unpack GPU kernels.
+
+### 6.1 Synthetic & Heavy-Tailed Outlier Verification (`group_size=64`)
+| Distribution | Bits | `scalar` | `rot_scalar` | **E₈ (RHT + ball)** | Δ vs `rot_scalar` | Δ vs `scalar` |
+|---|---:|---:|---:|---:|---:|---:|
+| Gaussian $\mathcal{N}(0, 1)$ | 2 | 9.34 dB | 9.39 dB | **10.24 dB** | **+0.85 dB** | +0.90 dB |
+| Gaussian $\mathcal{N}(0, 1)$ | 3 | 14.41 dB | 14.45 dB | **15.93 dB** | **+1.48 dB** | +1.52 dB |
+| Gaussian $\mathcal{N}(0, 1)$ | 4 | 19.60 dB | 19.63 dB | **21.45 dB** | **+1.83 dB** | +1.85 dB |
+| Student-$t_3$ (outliers) | 2 | 5.27 dB | 9.67 dB | **10.45 dB** | **+0.78 dB** | +5.18 dB |
+| Student-$t_3$ (outliers) | 3 | 7.82 dB | 14.79 dB | **16.12 dB** | **+1.33 dB** | +8.31 dB |
+| Student-$t_3$ (outliers) | 4 | 9.77 dB | 19.89 dB | **21.60 dB** | **+1.70 dB** | +11.82 dB |
+
+### 6.2 `Qwen/Qwen2.5-1.5B-Instruct` Zero-Shot Linear Weights (`196` layers, `1,310,195,712` params, `G=64`, `refine_scale=True`)
+Shared 6-point per-group MSE scale refinement (`SCALE_REFINE_MULTS = (0.75, 0.90, 1.0, 1.20, 1.50, 2.00)`), zero extra metadata bytes. GSM8K evaluated greedily on the first `n=200` test problems (skipped if PPL > 100).
+
+| Bits | Method | WikiText-2 PPL (↓) | Excess PPL vs FP16 | GSM8K `n=200` (↑) |
+|---:|---|---:|---:|---:|
+| 16 | `fp16` | **11.663** | — | **44.5%** (89/200) |
+| 4 | `scalar` (refined) | 15.029 | +3.366 | 28.5% (57/200) |
+| 4 | `rot_scalar` (RHT + refined) | 13.013 | +1.350 | 40.0% (80/200) |
+| 4 | **E₈ (RHT + refined)** | **12.700** | **+1.037 (−23.2% vs `rot_scalar`)** | **40.0%** (80/200) |
+| 3 | `scalar` (refined) | 68.721 | +57.058 | 0.5% (1/200) |
+| 3 | `rot_scalar` (RHT + refined) | 18.707 | +7.044 | 27.0% (54/200) |
+| 3 | **E₈ (RHT + refined)** | **16.151** | **+4.488 (−36.3% vs `rot_scalar`)** | **29.5%** (59/200) |
+| 2 | `scalar` (refined) | 99,671.4 | +99,659.7 | skipped (PPL > 100) |
+| 2 | `rot_scalar` (refined) | 604.5 | +592.8 | skipped (PPL > 100) |
+| 2 | **E₈ (RHT + refined)** | **215.8** | **+204.1 (2.8× lower PPL)** | skipped (PPL > 100) |
+
+*Key finding:* E₈ cuts excess perplexity loss over `rot_scalar` at every bit width (**−23.2%** at 4-bit, **−36.3%** at 3-bit, **2.8× lower PPL** at 2-bit), and **3-bit E₈ (`29.5%` GSM8K) edges out 4-bit unrotated `scalar` (`28.5%`) using 25% less weight memory.**
+
+### 6.3 `Qwen/Qwen2.5-1.5B-Instruct` KIVI-Layout KV-Cache (`K` per-channel `G=32`, `V` per-token `G=128`, `sink=4`, `center=True`, `outlier_safe=True`)
+Uses the KIVI (ICML 2024) layout to isolate Qwen2.5's fixed per-channel Key outliers (naive per-token K quantization failed across all methods at 5,504–28,717 PPL).
+
+| Bits | Method | WikiText-2 PPL (↓) | Excess PPL vs FP16 | GSM8K `n=200` (↑) |
+|---:|---|---:|---:|---:|
+| 16 | `fp16` | **8.740** | — | **44.5%** (89/200) |
+| 4 | `scalar` (KIVI) | 9.154 | +0.414 | 38.5% (77/200) |
+| 4 | `rot_scalar` (KIVI + RHT) | 8.872 | +0.132 | **43.0%** (86/200) |
+| 4 | **E₈ (KIVI + RHT + $O(8)$)** | **8.831** | **+0.091 (−31.1% vs `rot_scalar`)** | 42.5% (85/200) |
+| 3 | `scalar` (KIVI) | 10.247 | +1.507 | 31.0% (62/200) |
+| 3 | `rot_scalar` (KIVI + RHT) | 9.351 | +0.611 | 38.5% (77/200) |
+| 3 | **E₈ (KIVI + RHT + $O(8)$)** | **9.065** | **+0.325 (−46.8% vs `rot_scalar`)** | **40.0%** (80/200) |
+| 2 | `scalar` (KIVI) | 44.995 | +36.255 | 1.0% (2/200) |
+| 2 | `rot_scalar` (KIVI + RHT) | 13.090 | +4.350 | 21.5% (43/200) |
+| 2 | **E₈ (KIVI + RHT + $O(8)$)** | **10.994** | **+2.254 (−48.2% vs `rot_scalar`)** | **30.5%** (61/200) |
+
+*Key findings:*
+- At **2-bit** (8× KV compression), E₈ cuts `rot_scalar`'s excess PPL nearly in half (**−48.2%**) and boosts GSM8K accuracy by **+9.0 points** (`30.5%` vs `21.5%`, vs `1.0%` unrotated KIVI `scalar`).
+- At **3-bit**, E₈ (`9.065` PPL, `40.0%` GSM8K) **beats 4-bit KIVI `scalar` (`9.154` PPL, `38.5%` GSM8K)** on both metrics with 25% less KV memory.
+
+### 6.4 `Qwen/Qwen2.5-3B-Instruct` Zero-Shot Linear Weights WikiText-2 PPL (`G=64`, `refine_scale=True`)
+*(GSM8K `n=200` and 3B KIVI KV-cache PPL pending Kaggle Cell 5 completion.)*
+
+| Bits | `scalar` (refined) | `rot_scalar` (RHT + refined) | **E₈ (RHT + refined)** | E₈ vs `rot_scalar` |
+|---:|---:|---:|---:|---:|
+| 16 (`fp16`) | — | — | **10.534** | reference |
+| 4 | 13.909 | 12.317 | **11.298** | **−57.2% excess PPL** (+0.764 vs +1.783) |
+| 3 | 119,691.0 | 113.659 | **18.754** | **6.1× lower PPL** (only coherent method) |
+| 2 | 149,357,748 | 149,768.8 | 306,100.9 | all 3 RTN methods collapse without calibration |
