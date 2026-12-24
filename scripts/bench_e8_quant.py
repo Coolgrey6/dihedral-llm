@@ -209,6 +209,8 @@ def _eval_wikitext_ppl(
     sink_tokens: int = 4,
     kv_center: bool = True,
     kv_outlier_safe: bool = True,
+    k_layout: str = "per_channel",
+    k_group_size: int = 32,
 ) -> float:
     """Compute WikiText-2 PPL. When kv_method is set, caches prefix via QuantizedKVCache."""
     total_nll = 0.0
@@ -228,7 +230,6 @@ def _eval_wikitext_ppl(
                 total_nll += nll.item()
                 total_tok += targets.numel()
             else:
-                # Prefill first `prefill_len` tokens into QuantizedKVCache, then score the rest
                 cache = QuantizedKVCache(
                     method=kv_method,
                     bits=kv_bits,
@@ -237,8 +238,16 @@ def _eval_wikitext_ppl(
                     sink_tokens=sink_tokens,
                     center=kv_center,
                     outlier_safe=kv_outlier_safe,
+                    k_layout=k_layout,
+                    k_group_size=k_group_size,
                 )
-                p = min(prefill_len, inp.size(1) // 2)
+                if k_layout == "per_channel":
+                    p = min(
+                        sink_tokens + ((inp.size(1) // 2) // k_group_size) * k_group_size,
+                        inp.size(1) - 64,
+                    )
+                else:
+                    p = min(prefill_len, inp.size(1) // 2)
                 pre = model(input_ids=inp[:, :p], past_key_values=cache, use_cache=True)
                 rest = model(input_ids=inp[:, p:], past_key_values=cache, use_cache=True)
                 logits = torch.cat([pre.logits[:, -1:, :], rest.logits[:, :-1, :]], dim=1).float()
@@ -267,6 +276,8 @@ def _eval_gsm8k(
     sink_tokens: int = 4,
     kv_center: bool = True,
     kv_outlier_safe: bool = True,
+    k_layout: str = "per_channel",
+    k_group_size: int = 32,
 ) -> Optional[float]:
     if not problems:
         return None
@@ -312,6 +323,8 @@ def _eval_gsm8k(
                         sink_tokens=sink_tokens,
                         center=kv_center,
                         outlier_safe=kv_outlier_safe,
+                        k_layout=k_layout,
+                        k_group_size=k_group_size,
                     )
                 out = model.generate(**inp, **gen_kwargs)
                 for i, prob in enumerate(batch):
@@ -349,14 +362,16 @@ def bench_kv(
     sink_tokens: int = 4,
     kv_center: bool = True,
     kv_outlier_safe: bool = True,
+    k_layout: str = "per_channel",
+    k_group_size: int = 32,
     max_ppl_for_gsm8k: float = 100.0,
     out_path: Optional[str] = None,
     payload: Optional[Dict[str, object]] = None,
     target_dict: Optional[Dict[str, object]] = None,
 ) -> List[dict]:
     print(
-        "\n## [%s] KV-Cache Quantization (group_size=%d, sink=%d, center=%s, outlier_safe=%s)"
-        % (_ts(), group_size, sink_tokens, kv_center, kv_outlier_safe),
+        "\n## [%s] KV-Cache Quantization (layout=%s, k_group=%d, v_group=%d, sink=%d, center=%s, outlier_safe=%s)"
+        % (_ts(), k_layout, k_group_size, group_size, sink_tokens, kv_center, kv_outlier_safe),
         flush=True,
     )
     rows: List[dict] = []
@@ -375,6 +390,7 @@ def bench_kv(
         ppl = _eval_wikitext_ppl(
             model, chunks, device, kv_method=m, kv_bits=b, group_size=group_size,
             sink_tokens=sink_tokens, kv_center=kv_center, kv_outlier_safe=kv_outlier_safe,
+            k_layout=k_layout, k_group_size=k_group_size,
         )
         dt = time.time() - t0
         r = {
@@ -410,6 +426,7 @@ def bench_kv(
                 kv_method=m, kv_bits=b, group_size=group_size,
                 batch_size=batch_size, tag=f"kv {m} {b}b",
                 sink_tokens=sink_tokens, kv_center=kv_center, kv_outlier_safe=kv_outlier_safe,
+                k_layout=k_layout, k_group_size=k_group_size,
             )
             dt = time.time() - t0
             r["gsm8k_acc"] = None if acc is None else round(acc, 2)
@@ -529,6 +546,10 @@ def main() -> None:
     parser.add_argument("--bits", nargs="+", type=int, default=[1, 2, 3, 4])
     parser.add_argument("--group-size", type=int, default=64)
     parser.add_argument("--kv-group-size", type=int, default=128)
+    parser.add_argument("--kv-layout", choices=["per_channel", "per_token"], default="per_channel",
+                        help="KV cache Key layout ('per_channel'=KIVI default, 'per_token'=legacy)")
+    parser.add_argument("--k-group-size", type=int, default=32,
+                        help="Token block size for KIVI per-channel Key quantization")
     parser.add_argument("--sink-tokens", type=int, default=4)
     parser.add_argument("--kv-no-center", action="store_true")
     parser.add_argument("--kv-no-outlier-safe", action="store_true")
@@ -554,6 +575,8 @@ def main() -> None:
         "bits": args.bits,
         "group_size": args.group_size,
         "kv_group_size": args.kv_group_size,
+        "kv_layout": args.kv_layout,
+        "k_group_size": args.k_group_size,
         "sink_tokens": args.sink_tokens,
         "kv_center": not args.kv_no_center,
         "kv_outlier_safe": not args.kv_no_outlier_safe,
@@ -617,6 +640,8 @@ def main() -> None:
                     sink_tokens=args.sink_tokens,
                     kv_center=not args.kv_no_center,
                     kv_outlier_safe=not args.kv_no_outlier_safe,
+                    k_layout=args.kv_layout,
+                    k_group_size=args.k_group_size,
                     max_ppl_for_gsm8k=args.max_ppl_for_gsm8k,
                     out_path=args.out,
                     payload=payload,

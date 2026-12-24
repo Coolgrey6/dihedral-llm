@@ -150,7 +150,7 @@ def test_quantized_kv_cache():
 
     c_e8 = QuantizedKVCache(
         method="e8", bits=2, group_size=64, seed=42,
-        sink_tokens=0, center=False, outlier_safe=False,
+        sink_tokens=0, center=False, outlier_safe=False, k_layout="per_token",
     )
     ko2, vo2 = c_e8.update(k.clone(), v.clone(), layer_idx=0)
     assert ko2.shape == k.shape and vo2.shape == v.shape
@@ -210,7 +210,9 @@ def test_kv_cache_sink_tokens_preserved():
     k_dec = torch.randn(1, 2, 1, 128, generator=g)
     v_dec = torch.randn(1, 2, 1, 128, generator=g)
 
-    cache = QuantizedKVCache(method="e8", bits=2, group_size=128, seed=42, sink_tokens=4)
+    cache = QuantizedKVCache(
+        method="e8", bits=2, group_size=128, seed=42, sink_tokens=4, k_layout="per_token"
+    )
     ko, vo = cache.update(k_pre.clone(), v_pre.clone(), layer_idx=0)
     assert torch.equal(ko[:, :, :4, :], k_pre[:, :, :4, :])
     assert torch.equal(vo[:, :, :4, :], v_pre[:, :, :4, :])
@@ -223,3 +225,67 @@ def test_kv_cache_sink_tokens_preserved():
     assert torch.equal(vo2[:, :, :4, :], v_pre[:, :, :4, :])
     assert not torch.equal(ko2[:, :, 10:, :], k_dec)
     assert not torch.equal(vo2[:, :, 10:, :], v_dec)
+
+
+def test_kivi_per_channel_rescues_200x_key_outliers():
+    g = torch.Generator().manual_seed(101)
+    k = torch.randn(1, 2, 132, 128, generator=g)
+    v = torch.randn(1, 2, 132, 128, generator=g)
+    k[:, :, :, 3] = 200.0
+    k[:, :, :, 67] = -180.0
+
+    mses = {}
+    for meth in ("scalar", "rot_scalar", "e8"):
+        cache = QuantizedKVCache(
+            method=meth, bits=4, group_size=128, k_layout="per_channel",
+            k_group_size=32, sink_tokens=4, center=True, outlier_safe=True, seed=42,
+        )
+        ko, vo = cache.update(k.clone(), v.clone(), layer_idx=0)
+        assert torch.equal(ko[:, :, :4, :], k[:, :, :4, :])
+        assert torch.equal(vo[:, :, :4, :], v[:, :, :4, :])
+        # Normal channels (10:) on quantized tokens (4:132) must NOT be polluted by 200x outlier channels
+        normal_mse = (k[:, :, 4:, 10:] - ko[:, :, 4:, 10:]).double().pow(2).mean().item()
+        mses[meth] = normal_mse
+        assert normal_mse < 0.02, f"{meth}: normal_mse={normal_mse:.5f} (too high!)"
+
+    assert mses["e8"] < mses["rot_scalar"], f"E8 {mses['e8']:.5f} vs rot_scalar {mses['rot_scalar']:.5f}"
+    assert mses["e8"] < mses["scalar"], f"E8 {mses['e8']:.5f} vs scalar {mses['scalar']:.5f}"
+
+
+def test_kivi_kv_cache_prefill_and_decode_with_qwen2():
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    torch.manual_seed(0)
+    cfg = Qwen2Config(
+        vocab_size=512, hidden_size=256, intermediate_size=512,
+        num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=2,
+    )
+    model = Qwen2ForCausalLM(cfg).eval()
+    cache = QuantizedKVCache(
+        method="e8", bits=3, group_size=128, k_layout="per_channel",
+        k_group_size=32, sink_tokens=4,
+    )
+    # Prefill T=36 (4 sinks + 32 quantized), then decode 35 tokens crossing another 32-token flush
+    inp = torch.randint(0, 512, (1, 36))
+    with torch.no_grad():
+        out = model(input_ids=inp, past_key_values=cache, use_cache=True)
+        assert out.logits.shape == (1, 36, 512)
+        nxt = out.logits[:, -1:, :].argmax(dim=-1)
+        for _ in range(35):
+            out = model(input_ids=nxt, past_key_values=cache, use_cache=True)
+            nxt = out.logits[:, -1:, :].argmax(dim=-1)
+    assert cache.get_seq_length(0) == 71
+
+    # Batched model.generate with KIVI cache
+    xb = torch.randint(0, 512, (4, 16))
+    mask = torch.ones_like(xb)
+    gen_cache = QuantizedKVCache(
+        method="e8", bits=3, group_size=128, k_layout="per_channel",
+        k_group_size=32, sink_tokens=4,
+    )
+    with torch.no_grad():
+        gen = model.generate(
+            input_ids=xb, attention_mask=mask, past_key_values=gen_cache,
+            max_new_tokens=24, do_sample=False, use_cache=True, pad_token_id=0,
+        )
+    assert gen.shape == (4, 40)

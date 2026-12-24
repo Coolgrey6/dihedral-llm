@@ -428,7 +428,11 @@ def quantize_tensor(
 class QuantizedKVCache(DynamicCache):
     """Hugging Face DynamicCache that quantizes newly appended K and V states on update.
 
-    Preserves the first `sink_tokens` tokens in exact FP16 (StreamingLLM / attention-sink fix)
+    Default `k_layout='per_channel'` uses the KIVI (ICML 2024) layout:
+      - Keys (`K`) are quantized per-channel across `k_group_size`-token blocks (with a tiny FP16
+        residual buffer until a block fills), isolating fixed per-channel outliers in Qwen2.5.
+      - Values (`V`) are quantized per-token along `head_dim` (`group_size`).
+    Preserves the first `sink_tokens` tokens in exact FP16 (StreamingLLM attention-sink fix)
     and optionally applies per-group centering + outlier-safe scaling before quantization.
     """
 
@@ -442,8 +446,14 @@ class QuantizedKVCache(DynamicCache):
         center: bool = True,
         outlier_safe: bool = True,
         refine_scale: bool = False,
+        k_layout: str = "per_channel",
+        k_group_size: int = 32,
     ) -> None:
         super().__init__()
+        if k_layout not in ("per_channel", "per_token"):
+            raise ValueError(f"Unknown k_layout={k_layout!r}; expected 'per_channel' or 'per_token'")
+        if k_group_size % 8 != 0:
+            raise ValueError(f"k_group_size must be a multiple of 8, got {k_group_size}")
         self.method = method
         self.bits = bits
         self.group_size = group_size
@@ -452,18 +462,30 @@ class QuantizedKVCache(DynamicCache):
         self.center = center
         self.outlier_safe = outlier_safe
         self.refine_scale = refine_scale
+        self.k_layout = k_layout
+        self.k_group_size = k_group_size
+        self._k_frozen: Dict[int, torch.Tensor] = {}
+        self._k_res: Dict[int, torch.Tensor] = {}
 
-    def _quantize_kv_part(self, tensor: torch.Tensor, seed: int) -> torch.Tensor:
+    def _quantize_kv_part(
+        self, tensor: torch.Tensor, seed: int, group_size: Optional[int] = None
+    ) -> torch.Tensor:
         return quantize_tensor(
             tensor,
             method=self.method,
             bits=self.bits,
-            group_size=self.group_size,
+            group_size=self.group_size if group_size is None else group_size,
             seed=seed,
             center=self.center,
             outlier_safe=self.outlier_safe,
             refine_scale=self.refine_scale,
         )
+
+    def _append_k_frozen(self, layer_idx: int, tensor: torch.Tensor) -> None:
+        if layer_idx in self._k_frozen:
+            self._k_frozen[layer_idx] = torch.cat([self._k_frozen[layer_idx], tensor], dim=-2)
+        else:
+            self._k_frozen[layer_idx] = tensor
 
     def update(
         self,
@@ -472,10 +494,14 @@ class QuantizedKVCache(DynamicCache):
         layer_idx: int,
         cache_kwargs: Optional[dict] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        if self.method != "fp16":
-            cur_len = self.get_seq_length(layer_idx)
-            seq_len = key_states.shape[-2]
-            keep = max(0, min(self.sink_tokens - cur_len, seq_len))
+        if self.method == "fp16":
+            return super().update(key_states, value_states, layer_idx, cache_kwargs)
+
+        cur_len = self.get_seq_length(layer_idx)
+        seq_len = key_states.shape[-2]
+        keep = max(0, min(self.sink_tokens - cur_len, seq_len))
+
+        if self.k_layout == "per_token":
             if keep < seq_len:
                 if keep > 0:
                     k_tail = self._quantize_kv_part(key_states[:, :, keep:, :], self.seed + 2 * layer_idx)
@@ -485,7 +511,50 @@ class QuantizedKVCache(DynamicCache):
                 else:
                     key_states = self._quantize_kv_part(key_states, self.seed + 2 * layer_idx)
                     value_states = self._quantize_kv_part(value_states, self.seed + 2 * layer_idx + 1)
-        return super().update(key_states, value_states, layer_idx, cache_kwargs)
+            return super().update(key_states, value_states, layer_idx, cache_kwargs)
+
+        # KIVI per-channel layout for Keys + per-token layout for Values
+        if keep > 0:
+            self._append_k_frozen(layer_idx, key_states[:, :, :keep, :])
+        k_tail = key_states[:, :, keep:, :]
+        if k_tail.shape[-2] > 0:
+            if layer_idx in self._k_res:
+                res = torch.cat([self._k_res[layer_idx], k_tail], dim=-2)
+            else:
+                res = k_tail
+            if res.shape[-2] >= self.k_group_size:
+                n_full = (res.shape[-2] // self.k_group_size) * self.k_group_size
+                k_blk = res[:, :, :n_full, :]
+                rem = res[:, :, n_full:, :]
+                if rem.shape[-2] > 0:
+                    self._k_res[layer_idx] = rem
+                else:
+                    self._k_res.pop(layer_idx, None)
+                # Transpose (B, H, n_full, D) -> (B, H, D, n_full) so each channel is quantized across T
+                k_blk_t = k_blk.transpose(-1, -2).contiguous()
+                k_blk_q = self._quantize_kv_part(
+                    k_blk_t, self.seed + 2 * layer_idx, group_size=self.k_group_size
+                ).transpose(-1, -2).contiguous()
+                self._append_k_frozen(layer_idx, k_blk_q)
+            else:
+                self._k_res[layer_idx] = res
+
+        k_parts = []
+        if layer_idx in self._k_frozen:
+            k_parts.append(self._k_frozen[layer_idx])
+        if layer_idx in self._k_res:
+            k_parts.append(self._k_res[layer_idx])
+        full_k = k_parts[0] if len(k_parts) == 1 else torch.cat(k_parts, dim=-2)
+
+        if keep < seq_len:
+            if keep > 0:
+                v_tail = self._quantize_kv_part(value_states[:, :, keep:, :], self.seed + 2 * layer_idx + 1)
+                value_states = torch.cat([value_states[:, :, :keep, :], v_tail], dim=-2)
+            else:
+                value_states = self._quantize_kv_part(value_states, self.seed + 2 * layer_idx + 1)
+
+        _, full_v = super().update(key_states, value_states, layer_idx, cache_kwargs)
+        return full_k, full_v
 
 
 def quantize_linear_weights(
