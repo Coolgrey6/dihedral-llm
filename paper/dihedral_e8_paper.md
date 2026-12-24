@@ -12,7 +12,7 @@ We study **Dihedral-E₈**, a set of discrete-geometry modules built from the 24
 1. **From scratch on TinyStories (29.4M params):** the full stack reaches validation loss `1.5382`. A parameter-matched vanilla transformer reaches `1.5395`, so the gain comes from parameter count.
 2. **From scratch on E₈ root-graph random walks (1.33M params, 3 seeds):** the full stack beats the matched baseline by **−0.0893 nats (>17σ)**, cutting excess KL above the entropy floor by **33.2%**.
 3. **As zero-initialized residual adapters on pretrained Qwen2.5-1.5B-Instruct (1.38M trainable params, 0.09%):** both the E₈ adapter and the parameter-matched control raise GSM8K exact accuracy from `28.0%` to about `47%` on 200 test problems (`47.5%` vs `46.5%`, within sampling noise).
-4. **As calibration-free zero-shot $O(8)$ lattice quantization on Qwen2.5-1.5B & 3B (Pass 3):** replacing dense softmax layers with the exact Conway–Sloane $O(8)$ E₈ decoder and E₈ theta-series bit caps strictly beats bit-, rotation-, and scale-matched scalar controls on **both linear weights and KIVI-layout KV-caches**. At 2-bit KV-cache on Qwen2.5-1.5B, E₈ cuts excess perplexity degradation vs Hadamard-rotated scalar by **−48.2%** (`10.994` vs `13.090`) and lifts GSM8K (`n=200`) by **+9.0 points** (`30.5%` vs `21.5%`). On Qwen2.5-3B weights, 3-bit E₈ (`18.754` PPL) is the only zero-shot RTN method that stays coherent (`rot_scalar`: `113.659`, `scalar`: `119,691.0`).
+4. **As calibration-free zero-shot $O(8)$ lattice quantization on Qwen2.5-1.5B & 3B (Pass 3):** replacing dense softmax layers with the exact Conway–Sloane $O(8)$ E₈ decoder and E₈ theta-series bit caps strictly beats bit-, rotation-, and scale-matched scalar controls on **both linear weights and KIVI-layout KV-caches**, and the margin widens from `1.5B` to `3B`. At 2-bit KV-cache, E₈ cuts excess perplexity degradation vs Hadamard-rotated scalar by **−48.2%** on `1.5B` (`10.994` vs `13.090`, **+9.0 pts GSM8K** at `30.5%` vs `21.5%`) and **−55.0%** on `3B` (`9.355` vs `11.445`). On `3B` weights (`n=200` GSM8K), 4-bit E₈ hits **`46.5%`** (FP16 `47.0%`, `rot_scalar` `41.5%`, `−57.2%` excess PPL), and 3-bit E₈ (`18.754` PPL, **`41.0%` GSM8K**) is the only zero-shot RTN method that stays coherent (`rot_scalar` `113.659`, `scalar` `119,691.0`).
 
 Inside dense continuous layers, E₈ is neutral on general English and math. Where 8D sphere packing is mathematically optimal — **low-bit quantization of weights and KV-caches** — it delivers large, consistent, calibration-free wins over strong controls.
 
@@ -95,8 +95,17 @@ Exact branchless Conway–Sloane $O(8)$ nearest-point decoding on $E_8 = D_8 \cu
 - 3-bit: `scalar` `10.247` (`31.0%`) · `rot_scalar` `9.351` (`38.5%`) · **E₈ `9.065` (−46.8% excess PPL vs `rot_scalar`, `40.0%`)**
 - 2-bit: `scalar` `44.995` (`1.0%`) · `rot_scalar` `13.090` (`21.5%`) · **E₈ `10.994` (−48.2% excess PPL vs `rot_scalar`, `30.5%`)**
 
-**Qwen2.5-3B Linear Weights WikiText-2 PPL (`G=64`, `refine_scale=True`; GSM8K pending):**
-- FP16: `10.534` · 4-bit: `13.909` / `12.317` / **E₈ `11.298`** (**−57.2% excess PPL**) · 3-bit: `119,691.0` / `113.659` / **E₈ `18.754`** (**6.1× lower PPL**) · 2-bit: all three RTN methods collapse without calibration.
+**Qwen2.5-3B Linear Weights (`2.77B` params, `G=64`, 6-point MSE `refine_scale=True`, `n=200` GSM8K):**
+- FP16: PPL `10.534` · GSM8K `47.0%` (94/200)
+- 4-bit: `scalar` `13.909` (`39.0%`) · `rot_scalar` `12.317` (`41.5%`) · **E₈ `11.298` (−57.2% excess PPL vs `rot_scalar`, `46.5%` / 93/200)**
+- 3-bit: `scalar` `119,691.0` · `rot_scalar` `113.659` · **E₈ `18.754` (6.1× lower PPL, `41.0%` / 82/200 — only coherent 3-bit method)**
+- 2-bit: all three RTN methods collapse without calibration (`149.4M` / `149.8K` / `306.1K`).
+
+**Qwen2.5-3B KIVI-Layout KV-Cache WikiText-2 PPL (`K` per-channel `G=32`, `V` per-token `G=128`, `sink=4`):**
+- FP16: `7.642`
+- 4-bit: `scalar` `7.913` · `rot_scalar` `7.735` · **E₈ `7.702` (−35.4% excess PPL)**
+- 3-bit: `scalar` `8.685` · `rot_scalar` `8.076` · **E₈ `7.862` (−49.4% excess PPL, beats 4-bit `scalar`)**
+- 2-bit: `scalar` `28.449` · `rot_scalar` `11.445` · **E₈ `9.355` (−55.0% excess PPL vs `rot_scalar`)**
 
 ---
 
@@ -107,7 +116,7 @@ Exact branchless Conway–Sloane $O(8)$ nearest-point decoding on $E_8 = D_8 \cu
 3. **Lattice-structured data (E₈ root-graph walks, from scratch):** the full stack gives a large, reproducible sample-efficiency win (−33.2% excess KL) at identical parameter count.
 4. **Zero-shot LLM quantization (Pass 3, Qwen2.5-1.5B & 3B):** putting exact $O(8)$ Conway–Sloane E₈ lattice decoding where 8D sphere packing is provably optimal yields clean, calibration-free wins over strong Hadamard-rotated controls on both linear weights and KIVI KV-caches.
 
-**Next engineering steps:** complete Qwen2.5-3B GSM8K & KV-cache evaluations, verify on 7B-class models, and write fused Triton/CUDA pack/unpack kernels to turn simulated bit budgets into real VRAM and throughput speedups.
+**Next engineering steps:** verify on 7B-class models (plus 3B KV GSM8K), and write fused Triton/CUDA pack/unpack kernels to turn simulated bit budgets into real VRAM and throughput speedups.
 
 ---
 

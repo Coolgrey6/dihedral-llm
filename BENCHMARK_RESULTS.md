@@ -145,12 +145,31 @@ Uses the KIVI (ICML 2024) layout to isolate Qwen2.5's fixed per-channel Key outl
 - At **2-bit** (8× KV compression), E₈ cuts `rot_scalar`'s excess PPL nearly in half (**−48.2%**) and boosts GSM8K accuracy by **+9.0 points** (`30.5%` vs `21.5%`, vs `1.0%` unrotated KIVI `scalar`).
 - At **3-bit**, E₈ (`9.065` PPL, `40.0%` GSM8K) **beats 4-bit KIVI `scalar` (`9.154` PPL, `38.5%` GSM8K)** on both metrics with 25% less KV memory.
 
-### 6.4 `Qwen/Qwen2.5-3B-Instruct` Zero-Shot Linear Weights WikiText-2 PPL (`G=64`, `refine_scale=True`)
-*(GSM8K `n=200` and 3B KIVI KV-cache PPL pending Kaggle Cell 5 completion.)*
+### 6.4 `Qwen/Qwen2.5-3B-Instruct` Zero-Shot Linear Weights (`252` layers, `2,774,745,088` params, `G=64`, `refine_scale=True`)
+Shared 6-point per-group MSE scale refinement, zero calibration data, zero training. GSM8K evaluated greedily on the first `n=200` test problems (skipped if PPL > 100).
 
-| Bits | `scalar` (refined) | `rot_scalar` (RHT + refined) | **E₈ (RHT + refined)** | E₈ vs `rot_scalar` |
+| Bits | Method | WikiText-2 PPL (↓) | Excess PPL vs FP16 | GSM8K `n=200` (↑) |
+|---:|---|---:|---:|---:|
+| 16 | `fp16` | **10.534** | — | **47.0%** (94/200) |
+| 4 | `scalar` (refined) | 13.909 | +3.375 | 39.0% (78/200) |
+| 4 | `rot_scalar` (RHT + refined) | 12.317 | +1.783 | 41.5% (83/200) |
+| 4 | **E₈ (RHT + refined)** | **11.298** | **+0.764 (−57.2% vs `rot_scalar`)** | **46.5%** (93/200) |
+| 3 | `scalar` (refined) | 119,691.0 | collapsed | skipped (PPL > 100) |
+| 3 | `rot_scalar` (RHT + refined) | 113.659 | collapsed | skipped (PPL > 100) |
+| 3 | **E₈ (RHT + refined)** | **18.754** | **+8.220 (6.1× lower PPL vs `rot_scalar`)** | **41.0%** (82/200) |
+| 2 | `scalar` (refined) | 149,357,748 | collapsed | skipped (PPL > 100) |
+| 2 | `rot_scalar` (RHT + refined) | 149,768.8 | collapsed | skipped (PPL > 100) |
+| 2 | `e8` (RHT + refined) | 306,100.9 | collapsed | skipped (PPL > 100) |
+
+*Key finding:* E₈'s margin over `rot_scalar` **grows with scale** from `1.5B` to `3B`. At 4-bit on `3B`, E₈ reaches **`46.5%` GSM8K** (within 0.5 pts of FP16 `47.0%`, **+5.0 pts** above `rot_scalar`). At 3-bit, E₈ is the **only** zero-shot RTN method that stays coherent — scoring **`41.0%` GSM8K**, which **beats 4-bit `scalar` (`39.0%`) and virtually ties 4-bit `rot_scalar` (`41.5%`) using 25% less weight memory.**
+
+### 6.5 `Qwen/Qwen2.5-3B-Instruct` KIVI-Layout KV-Cache WikiText-2 PPL (`K` per-channel `G=32`, `V` per-token `G=128`, `sink=4`, `center=True`, `outlier_safe=True`)
+
+| Bits | `scalar` (KIVI) | `rot_scalar` (KIVI + RHT) | **E₈ (KIVI + RHT + $O(8)$)** | Excess PPL Reduction vs `rot_scalar` |
 |---:|---:|---:|---:|---:|
-| 16 (`fp16`) | — | — | **10.534** | reference |
-| 4 | 13.909 | 12.317 | **11.298** | **−57.2% excess PPL** (+0.764 vs +1.783) |
-| 3 | 119,691.0 | 113.659 | **18.754** | **6.1× lower PPL** (only coherent method) |
-| 2 | 149,357,748 | 149,768.8 | 306,100.9 | all 3 RTN methods collapse without calibration |
+| 16 (`fp16`) | — | — | **7.642** | reference |
+| 4 | 7.913 (+0.271) | 7.735 (+0.094) | **7.702 (+0.060)** | **−35.4%** |
+| 3 | 8.685 (+1.043) | 8.076 (+0.435) | **7.862 (+0.220)** | **−49.4%** (beats 4-bit `scalar` `7.913`) |
+| 2 | 28.449 (+20.807) | 11.445 (+3.803) | **9.355 (+1.713)** | **−55.0%** (−91.8% vs `scalar`) |
+
+*Scaling note:* Across **every single bit width (2, 3, and 4 bits)**, E₈'s KV-cache advantage over `rot_scalar` widens from `1.5B` to `3B`: 2-bit `−48.2% → −55.0%`, 3-bit `−46.8% → −49.4%`, 4-bit `−31.1% → −35.4%`.

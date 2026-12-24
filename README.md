@@ -161,8 +161,9 @@ Branchless Conway–Sloane $O(8)$ E₈ nearest-lattice-point decoder with strict
 
 - **1.5B KIVI KV-cache (2-bit):** `10.994` PPL / `30.5%` GSM8K vs `13.090` / `21.5%` (`rot_scalar`) and `44.995` / `1.0%` (`scalar`)
 - **1.5B KIVI KV-cache (3-bit):** `9.065` PPL / `40.0%` GSM8K — beats 4-bit KIVI `scalar` (`9.154` / `38.5%`)
+- **3B KIVI KV-cache (2-bit PPL):** `9.355` vs `11.445` (`rot_scalar`, **−55.0% excess PPL**) and `28.449` (`scalar`) · **3-bit PPL:** `7.862` vs `8.076` (`rot_scalar`, beats 4-bit `scalar` `7.913`)
 - **1.5B Weights (3-bit, `n=200`):** `16.151` PPL / `29.5%` GSM8K vs `18.707` / `27.0%` (`rot_scalar`) and `68.721` / `0.5%` (`scalar`)
-- **3B Weights (3-bit PPL):** `18.754` vs `113.659` (`rot_scalar`) and `119,691.0` (`scalar`) · **4-bit PPL:** `11.298` (−57.2% excess PPL vs `rot_scalar`)
+- **3B Weights (`n=200`):** **3-bit E₈ `18.754` PPL / `41.0%` GSM8K** (only coherent method; `rot_scalar` `113.659`) · **4-bit E₈ `11.298` PPL / `46.5%` GSM8K** (FP16 `47.0%`, `rot_scalar` `41.5%`, **−57.2% excess PPL**)
 
 ```bash
 python scripts/bench_e8_quant.py --mode synthetic adapter
