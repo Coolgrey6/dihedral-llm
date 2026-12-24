@@ -48,6 +48,10 @@ E8_OPT_SCALE: Dict[int, float] = {
     4: 3.3500,  # K=89 (radius sqrt(178) ~ 13.342) -> ~21.43 dB (+1.79 dB vs scalar)
 }
 
+# Symmetric 6-point per-group MSE scale refinement grid (shared identically across
+# scalar, rot_scalar, and e8; zero extra metadata bytes — only 1 winning fp16 scale stored).
+SCALE_REFINE_MULTS: Tuple[float, ...] = (0.75, 0.90, 1.0, 1.20, 1.50, 2.00)
+
 _SIGN_CACHE: Dict[Tuple[int, int, str, torch.dtype], torch.Tensor] = {}
 _RHT_MAT_CACHE: Dict[Tuple[int, int, str, torch.dtype], Tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -244,6 +248,16 @@ def _pad_to_multiple(x: torch.Tensor, multiple: int) -> Tuple[torch.Tensor, int]
     return padded, pad
 
 
+def _quantize_scalar_group(
+    xg: torch.Tensor,
+    step: torch.Tensor,
+    half_levels: float,
+) -> torch.Tensor:
+    q_idx = torch.floor(xg / step) + 0.5
+    q_idx = q_idx.clamp(-half_levels, half_levels)
+    return q_idx * step
+
+
 def quantize_scalar_rtn(
     x: torch.Tensor,
     bits: int,
@@ -251,32 +265,67 @@ def quantize_scalar_rtn(
     rotate: bool = False,
     seed: int = 0,
     step_scale: Optional[float] = None,
+    center: bool = False,
+    outlier_safe: bool = False,
+    refine_scale: bool = False,
 ) -> torch.Tensor:
     """Fake-quantize using Gaussian-optimal mid-riser symmetric uniform quantizer."""
     if bits not in SCALAR_OPT_STEP:
         raise ValueError(f"Unsupported bits={bits}; expected one of {sorted(SCALAR_OPT_STEP)}")
     orig_dtype = x.dtype
     xp, pad = _pad_to_multiple(x.float(), group_size)
+    shape = xp.shape
+    mu: Optional[torch.Tensor] = None
+    if center:
+        xg0 = xp.reshape(*shape[:-1], shape[-1] // group_size, group_size)
+        mu = xg0.mean(dim=-1, keepdim=True)
+        xp = (xg0 - mu).reshape(shape)
     if rotate:
         xp = rht_forward(xp, block_size=group_size, seed=seed)
 
-    shape = xp.shape
     xg = xp.reshape(*shape[:-1], shape[-1] // group_size, group_size)
     rms = xg.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
 
     delta = SCALAR_OPT_STEP[bits] if step_scale is None else step_scale
     step = rms * delta
     half_levels = (1 << (bits - 1)) - 0.5  # e.g. b=1 -> 0.5, b=2 -> 1.5, b=3 -> 3.5, b=4 -> 7.5
-    q_idx = torch.floor(xg / step) + 0.5
-    q_idx = q_idx.clamp(-half_levels, half_levels)
-    xg_hat = q_idx * step
+    if outlier_safe:
+        max_abs = xg.abs().amax(dim=-1, keepdim=True)
+        step = torch.maximum(step, max_abs / (half_levels + 0.5) * 0.95)
+
+    if refine_scale:
+        best_hat = _quantize_scalar_group(xg, step * SCALE_REFINE_MULTS[0], half_levels)
+        best_mse = (xg - best_hat).pow(2).mean(dim=-1, keepdim=True)
+        for m in SCALE_REFINE_MULTS[1:]:
+            cand = _quantize_scalar_group(xg, step * m, half_levels)
+            cand_mse = (xg - cand).pow(2).mean(dim=-1, keepdim=True)
+            better = cand_mse < best_mse
+            best_hat = torch.where(better, cand, best_hat)
+            best_mse = torch.where(better, cand_mse, best_mse)
+        xg_hat = best_hat
+    else:
+        xg_hat = _quantize_scalar_group(xg, step, half_levels)
 
     out = xg_hat.reshape(shape)
     if rotate:
         out = rht_inverse(out, block_size=group_size, seed=seed)
+    if mu is not None:
+        out = (out.reshape(*shape[:-1], shape[-1] // group_size, group_size) + mu).reshape(shape)
     if pad:
         out = out[..., :-pad]
     return out.to(orig_dtype)
+
+
+def _quantize_e8_group(
+    xg: torch.Tensor,
+    s: torch.Tensor,
+    k_max: int,
+    group_size: int,
+) -> torch.Tensor:
+    z = xg * s
+    z8 = z.reshape(*xg.shape[:-1], group_size // 8, 8)
+    q8 = nearest_e8_ball(z8, k_max)
+    return q8.reshape(xg.shape) / s
 
 
 def quantize_e8_ball(
@@ -286,6 +335,9 @@ def quantize_e8_ball(
     rotate: bool = True,
     seed: int = 0,
     scale_mult: Optional[float] = None,
+    center: bool = False,
+    outlier_safe: bool = False,
+    refine_scale: bool = False,
 ) -> torch.Tensor:
     """Fake-quantize using exact O(8) E8 spherical-ball lattice quantizer."""
     if group_size % 8 != 0:
@@ -297,21 +349,46 @@ def quantize_e8_ball(
     s_mult = E8_OPT_SCALE[bits] if scale_mult is None else scale_mult
 
     xp, pad = _pad_to_multiple(x.float(), group_size)
+    shape = xp.shape
+    mu: Optional[torch.Tensor] = None
+    if center:
+        xg0 = xp.reshape(*shape[:-1], shape[-1] // group_size, group_size)
+        mu = xg0.mean(dim=-1, keepdim=True)
+        xp = (xg0 - mu).reshape(shape)
     if rotate:
         xp = rht_forward(xp, block_size=group_size, seed=seed)
 
-    shape = xp.shape
     xg = xp.reshape(*shape[:-1], shape[-1] // group_size, group_size)
     rms = xg.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
 
-    z = (xg / rms) * s_mult
-    z8 = z.reshape(*xg.shape[:-1], group_size // 8, 8)
-    q8 = nearest_e8_ball(z8, k_max)
-    xg_hat = (q8.reshape(xg.shape) / s_mult) * rms
+    s = s_mult / rms
+    if outlier_safe:
+        max_block_norm = (
+            xg.reshape(*xg.shape[:-1], group_size // 8, 8)
+            .norm(dim=-1)
+            .amax(dim=-1, keepdim=True)
+            .clamp_min(1e-8)
+        )
+        s = torch.minimum(s, (math.sqrt(2.0 * k_max) * 0.98) / max_block_norm)
+
+    if refine_scale:
+        best_hat = _quantize_e8_group(xg, s / SCALE_REFINE_MULTS[0], k_max, group_size)
+        best_mse = (xg - best_hat).pow(2).mean(dim=-1, keepdim=True)
+        for m in SCALE_REFINE_MULTS[1:]:
+            cand = _quantize_e8_group(xg, s / m, k_max, group_size)
+            cand_mse = (xg - cand).pow(2).mean(dim=-1, keepdim=True)
+            better = cand_mse < best_mse
+            best_hat = torch.where(better, cand, best_hat)
+            best_mse = torch.where(better, cand_mse, best_mse)
+        xg_hat = best_hat
+    else:
+        xg_hat = _quantize_e8_group(xg, s, k_max, group_size)
 
     out = xg_hat.reshape(shape)
     if rotate:
         out = rht_inverse(out, block_size=group_size, seed=seed)
+    if mu is not None:
+        out = (out.reshape(*shape[:-1], shape[-1] // group_size, group_size) + mu).reshape(shape)
     if pad:
         out = out[..., :-pad]
     return out.to(orig_dtype)
@@ -323,34 +400,70 @@ def quantize_tensor(
     bits: int = 2,
     group_size: int = 64,
     seed: int = 0,
+    center: bool = False,
+    outlier_safe: bool = False,
+    refine_scale: bool = False,
 ) -> torch.Tensor:
     """Unified quantization dispatcher for fp16, scalar, rot_scalar, and e8."""
     if method == "fp16":
         return x
     if method == "scalar":
-        return quantize_scalar_rtn(x, bits=bits, group_size=group_size, rotate=False, seed=seed)
+        return quantize_scalar_rtn(
+            x, bits=bits, group_size=group_size, rotate=False, seed=seed,
+            center=center, outlier_safe=outlier_safe, refine_scale=refine_scale,
+        )
     if method == "rot_scalar":
-        return quantize_scalar_rtn(x, bits=bits, group_size=group_size, rotate=True, seed=seed)
+        return quantize_scalar_rtn(
+            x, bits=bits, group_size=group_size, rotate=True, seed=seed,
+            center=center, outlier_safe=outlier_safe, refine_scale=refine_scale,
+        )
     if method == "e8":
-        return quantize_e8_ball(x, bits=bits, group_size=group_size, rotate=True, seed=seed)
+        return quantize_e8_ball(
+            x, bits=bits, group_size=group_size, rotate=True, seed=seed,
+            center=center, outlier_safe=outlier_safe, refine_scale=refine_scale,
+        )
     raise ValueError(f"Unknown quantization method: {method!r}")
 
 
 class QuantizedKVCache(DynamicCache):
-    """Hugging Face DynamicCache that quantizes newly appended K and V states on update."""
+    """Hugging Face DynamicCache that quantizes newly appended K and V states on update.
+
+    Preserves the first `sink_tokens` tokens in exact FP16 (StreamingLLM / attention-sink fix)
+    and optionally applies per-group centering + outlier-safe scaling before quantization.
+    """
 
     def __init__(
         self,
         method: str = "e8",
         bits: int = 2,
-        group_size: int = 64,
+        group_size: int = 128,
         seed: int = 42,
+        sink_tokens: int = 4,
+        center: bool = True,
+        outlier_safe: bool = True,
+        refine_scale: bool = False,
     ) -> None:
         super().__init__()
         self.method = method
         self.bits = bits
         self.group_size = group_size
         self.seed = seed
+        self.sink_tokens = sink_tokens
+        self.center = center
+        self.outlier_safe = outlier_safe
+        self.refine_scale = refine_scale
+
+    def _quantize_kv_part(self, tensor: torch.Tensor, seed: int) -> torch.Tensor:
+        return quantize_tensor(
+            tensor,
+            method=self.method,
+            bits=self.bits,
+            group_size=self.group_size,
+            seed=seed,
+            center=self.center,
+            outlier_safe=self.outlier_safe,
+            refine_scale=self.refine_scale,
+        )
 
     def update(
         self,
@@ -360,20 +473,18 @@ class QuantizedKVCache(DynamicCache):
         cache_kwargs: Optional[dict] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.method != "fp16":
-            key_states = quantize_tensor(
-                key_states,
-                method=self.method,
-                bits=self.bits,
-                group_size=self.group_size,
-                seed=self.seed + 2 * layer_idx,
-            )
-            value_states = quantize_tensor(
-                value_states,
-                method=self.method,
-                bits=self.bits,
-                group_size=self.group_size,
-                seed=self.seed + 2 * layer_idx + 1,
-            )
+            cur_len = self.get_seq_length(layer_idx)
+            seq_len = key_states.shape[-2]
+            keep = max(0, min(self.sink_tokens - cur_len, seq_len))
+            if keep < seq_len:
+                if keep > 0:
+                    k_tail = self._quantize_kv_part(key_states[:, :, keep:, :], self.seed + 2 * layer_idx)
+                    v_tail = self._quantize_kv_part(value_states[:, :, keep:, :], self.seed + 2 * layer_idx + 1)
+                    key_states = torch.cat([key_states[:, :, :keep, :], k_tail], dim=-2)
+                    value_states = torch.cat([value_states[:, :, :keep, :], v_tail], dim=-2)
+                else:
+                    key_states = self._quantize_kv_part(key_states, self.seed + 2 * layer_idx)
+                    value_states = self._quantize_kv_part(value_states, self.seed + 2 * layer_idx + 1)
         return super().update(key_states, value_states, layer_idx, cache_kwargs)
 
 
@@ -384,6 +495,8 @@ def quantize_linear_weights(
     group_size: int = 64,
     exclude: Sequence[str] = ("lm_head",),
     seed: int = 42,
+    refine_scale: bool = False,
+    outlier_safe: bool = False,
 ) -> Tuple[int, int]:
     """Quantize nn.Linear weights in-place along input features. Returns (n_layers, n_params)."""
     if method == "fp16":
@@ -405,6 +518,8 @@ def quantize_linear_weights(
                 bits=bits,
                 group_size=group_size,
                 seed=seed + idx,
+                refine_scale=refine_scale,
+                outlier_safe=outlier_safe,
             )
             mod.weight.data.copy_(w_hat)
             n_layers += 1

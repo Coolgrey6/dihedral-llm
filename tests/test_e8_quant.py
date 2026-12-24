@@ -148,7 +148,10 @@ def test_quantized_kv_cache():
     assert torch.equal(ko, k)
     assert torch.equal(vo, v)
 
-    c_e8 = QuantizedKVCache(method="e8", bits=2, group_size=64, seed=42)
+    c_e8 = QuantizedKVCache(
+        method="e8", bits=2, group_size=64, seed=42,
+        sink_tokens=0, center=False, outlier_safe=False,
+    )
     ko2, vo2 = c_e8.update(k.clone(), v.clone(), layer_idx=0)
     assert ko2.shape == k.shape and vo2.shape == v.shape
     assert not torch.equal(ko2, k)
@@ -158,3 +161,65 @@ def test_quantized_kv_cache():
     assert torch.allclose(
         vo2, quantize_tensor(v, method="e8", bits=2, group_size=64, seed=43), atol=1e-6
     )
+
+
+def test_refine_scale_improves_or_matches_and_e8_wins():
+    g = torch.Generator().manual_seed(314)
+    x_gauss = torch.randn(1024, 64, generator=g)
+    z = torch.randn(1024, 64, generator=g)
+    chi2 = torch.randn(1024, 64, 3, generator=g).pow(2).sum(dim=-1)
+    x_heavy = z / torch.sqrt(chi2 / 3.0)
+    x_heavy = x_heavy / x_heavy.std()
+
+    for x in (x_gauss, x_heavy):
+        for b in (2, 3, 4):
+            sqnrs = {}
+            for m in ("scalar", "rot_scalar", "e8"):
+                base = quantize_tensor(x, method=m, bits=b, group_size=64, seed=0, refine_scale=False)
+                ref = quantize_tensor(x, method=m, bits=b, group_size=64, seed=0, refine_scale=True)
+                mse_base = (x.double() - base.double()).pow(2).mean().item()
+                mse_ref = (x.double() - ref.double()).pow(2).mean().item()
+                assert mse_ref <= mse_base + 1e-12, f"{m} b={b}: refined {mse_ref} > base {mse_base}"
+                sqnrs[m] = _sqnr_db(x, ref)
+            assert sqnrs["e8"] > sqnrs["rot_scalar"] + 0.5, f"b={b}: {sqnrs}"
+            assert sqnrs["e8"] > sqnrs["scalar"] + 0.5, f"b={b}: {sqnrs}"
+
+
+def test_outlier_safe_and_center_rescue_shifted_outliers():
+    g = torch.Generator().manual_seed(77)
+    x = torch.randn(1, 2, 32, 128, generator=g)
+    # Simulate Qwen2.5 post-RoPE key bias + extreme outlier spikes
+    x = x + 25.0
+    x[:, :, :, 0] += 50.0
+
+    raw_e8 = quantize_tensor(x, method="e8", bits=4, group_size=128, seed=0, center=False, outlier_safe=False)
+    fix_rs = quantize_tensor(x, method="rot_scalar", bits=4, group_size=128, seed=0, center=True, outlier_safe=True)
+    fix_e8 = quantize_tensor(x, method="e8", bits=4, group_size=128, seed=0, center=True, outlier_safe=True)
+
+    sqnr_raw = _sqnr_db(x, raw_e8)
+    sqnr_fix_rs = _sqnr_db(x, fix_rs)
+    sqnr_fix_e8 = _sqnr_db(x, fix_e8)
+    assert sqnr_fix_e8 - sqnr_raw > 10.0, f"expected >10 dB rescue, got {sqnr_fix_e8:.2f} vs {sqnr_raw:.2f}"
+    assert sqnr_fix_e8 > sqnr_fix_rs, f"expected E8 > rot_scalar, got {sqnr_fix_e8:.2f} vs {sqnr_fix_rs:.2f}"
+
+
+def test_kv_cache_sink_tokens_preserved():
+    g = torch.Generator().manual_seed(55)
+    k_pre = torch.randn(1, 2, 10, 128, generator=g)
+    v_pre = torch.randn(1, 2, 10, 128, generator=g)
+    k_dec = torch.randn(1, 2, 1, 128, generator=g)
+    v_dec = torch.randn(1, 2, 1, 128, generator=g)
+
+    cache = QuantizedKVCache(method="e8", bits=2, group_size=128, seed=42, sink_tokens=4)
+    ko, vo = cache.update(k_pre.clone(), v_pre.clone(), layer_idx=0)
+    assert torch.equal(ko[:, :, :4, :], k_pre[:, :, :4, :])
+    assert torch.equal(vo[:, :, :4, :], v_pre[:, :, :4, :])
+    assert not torch.equal(ko[:, :, 4:, :], k_pre[:, :, 4:, :])
+    assert not torch.equal(vo[:, :, 4:, :], v_pre[:, :, 4:, :])
+
+    ko2, vo2 = cache.update(k_dec.clone(), v_dec.clone(), layer_idx=0)
+    assert ko2.shape == (1, 2, 11, 128)
+    assert torch.equal(ko2[:, :, :4, :], k_pre[:, :, :4, :])
+    assert torch.equal(vo2[:, :, :4, :], v_pre[:, :, :4, :])
+    assert not torch.equal(ko2[:, :, 10:, :], k_dec)
+    assert not torch.equal(vo2[:, :, 10:, :], v_dec)
