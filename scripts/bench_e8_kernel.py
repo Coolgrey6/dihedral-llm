@@ -200,7 +200,7 @@ def bench_model_energy(
             torch.cuda.reset_peak_memory_stats()
 
         model = AutoModelForCausalLM.from_pretrained(
-            model_name, torch_dtype=torch.float16
+            model_name, dtype=torch.float16
         ).to(device).eval()
 
         pack_stats: Dict[str, float] = {}
@@ -294,7 +294,9 @@ def main() -> None:
         "triton_available": triton_available(),
         "bits": args.bits,
         "group_size": args.group_size,
-        "layers": bench_single_layers([(4096, 4096), (11008, 4096)], args.bits, device, args.group_size),
+        "layers": bench_single_layers(
+            [(256, 1536), (4096, 4096), (11008, 4096)], args.bits, device, args.group_size
+        ),
     }
     if not args.layers_only:
         payload["model"] = args.model

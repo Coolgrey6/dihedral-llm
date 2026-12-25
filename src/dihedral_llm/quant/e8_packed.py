@@ -261,8 +261,64 @@ def unpack_e8_tensor(
     return out.to(out_dtype)
 
 
+def _to_signed_int32(u64: torch.Tensor) -> torch.Tensor:
+    """Store 32-bit unsigned bit pattern in signed torch.int32."""
+    u = u64 & 0xFFFFFFFF
+    return torch.where(u >= (1 << 31), u - (1 << 32), u).to(torch.int32)
+
+
+def transpose_pack_for_gpu(packed: torch.Tensor, bits: int) -> torch.Tensor:
+    """Convert row-major packed weights (N, K8[, 3]) to coalesced GPU layout (0 extra bytes).
+
+      - bits=2: uint16 (K8, N)
+      - bits=3: int32  (K8 // 4, 3, N) packing 4 x 24-bit blocks into 3 contiguous 32-bit words
+      - bits=4: int32  (K8, N)
+    """
+    if bits in (2, 4):
+        if packed.ndim != 2:
+            raise ValueError(f"Expected 2D packed tensor for bits={bits}, got {packed.shape}")
+        return packed.transpose(0, 1).contiguous()
+    if bits == 3:
+        if packed.ndim != 3 or packed.shape[-1] != 3:
+            raise ValueError(f"Expected (N, K8, 3) tensor for bits=3, got {packed.shape}")
+        n, k8, _ = packed.shape
+        if k8 % 4 != 0:
+            raise ValueError(f"3-bit coalesced packing requires K8 % 4 == 0, got K8={k8}")
+        p = packed.to(torch.int64) & 0xFF
+        u = p[..., 0] | (p[..., 1] << 8) | (p[..., 2] << 16)  # (N, K8), 24-bit each
+        u4 = u.reshape(n, k8 // 4, 4)
+        u0, u1, u2, u3 = u4[..., 0], u4[..., 1], u4[..., 2], u4[..., 3]
+        w0 = u0 | ((u1 & 0xFF) << 24)
+        w1 = (u1 >> 8) | ((u2 & 0xFFFF) << 16)
+        w2 = (u2 >> 16) | (u3 << 8)
+        words = torch.stack((w0, w1, w2), dim=-1)  # (N, K8//4, 3)
+        return _to_signed_int32(words.permute(1, 2, 0)).contiguous()  # (K8//4, 3, N)
+    raise ValueError(f"Unsupported bits={bits}; expected 2, 3, or 4")
+
+
+def untranspose_pack_from_gpu(packed_t: torch.Tensor, bits: int) -> torch.Tensor:
+    """Exact inverse of transpose_pack_for_gpu back to row-major (N, K8[, 3])."""
+    if bits in (2, 4):
+        return packed_t.transpose(0, 1).contiguous()
+    if bits == 3:
+        if packed_t.ndim != 3 or packed_t.shape[1] != 3:
+            raise ValueError(f"Expected (K8//4, 3, N) tensor for bits=3, got {packed_t.shape}")
+        words = (packed_t.permute(2, 0, 1).to(torch.int64) & 0xFFFFFFFF)  # (N, K8//4, 3)
+        w0, w1, w2 = words[..., 0], words[..., 1], words[..., 2]
+        u0 = w0 & 0xFFFFFF
+        u1 = (w0 >> 24) | ((w1 & 0xFFFF) << 8)
+        u2 = (w1 >> 16) | ((w2 & 0xFF) << 16)
+        u3 = (w2 >> 8) & 0xFFFFFF
+        u = torch.stack((u0, u1, u2, u3), dim=-1).reshape(words.shape[0], -1)  # (N, K8)
+        b0 = (u & 0xFF).to(torch.uint8)
+        b1 = ((u >> 8) & 0xFF).to(torch.uint8)
+        b2 = ((u >> 16) & 0xFF).to(torch.uint8)
+        return torch.stack((b0, b1, b2), dim=-1).contiguous()
+    raise ValueError(f"Unsupported bits={bits}; expected 2, 3, or 4")
+
+
 class PackedE8Linear(nn.Module):
-    """Drop-in replacement for nn.Linear storing real bit-packed E8 Voronoi weights.
+    """Drop-in replacement for nn.Linear storing coalesced bit-packed E8 Voronoi weights.
 
     Applies exact RHT activation folding: y = rht_forward(x) @ W_rot^T (+ bias),
     so the weight matrix is never inverse-rotated during inference.
@@ -303,25 +359,47 @@ class PackedE8Linear(nn.Module):
         seed: int = 0,
         refine_scale: bool = True,
     ) -> "PackedE8Linear":
+        if bits == 3 and (group_size % 32 != 0):
+            raise ValueError(f"3-bit coalesced packing requires group_size % 32 == 0, got {group_size}")
         with torch.no_grad():
-            packed, scales, _, pad = pack_e8_tensor(
+            packed_rm, scales_rm, _, pad = pack_e8_tensor(
                 linear.weight.data,
                 bits=bits,
                 group_size=group_size,
                 seed=seed,
                 refine_scale=refine_scale,
             )
+            packed_t = transpose_pack_for_gpu(packed_rm, bits)
+            scales_t = scales_rm.transpose(0, 1).contiguous()  # (n_groups, N)
             bias = linear.bias.data if linear.bias is not None else None
         return cls(
             in_features=linear.in_features,
             out_features=linear.out_features,
-            packed_weight=packed,
-            scales=scales,
+            packed_weight=packed_t,
+            scales=scales_t,
             bits=bits,
             group_size=group_size,
             seed=seed,
             pad=pad,
             bias=bias,
+        )
+
+    def unpack_weight(
+        self, apply_rht_inverse: bool = True, out_dtype: torch.dtype = torch.float16
+    ) -> torch.Tensor:
+        """Unpack stored coalesced weights back to float (N, K)."""
+        packed_rm = untranspose_pack_from_gpu(self.packed_weight, self.bits)
+        scales_rm = self.scales.transpose(0, 1).contiguous()
+        return unpack_e8_tensor(
+            packed_rm,
+            scales_rm,
+            bits=self.bits,
+            group_size=self.group_size,
+            orig_shape=(self.out_features, self.in_features),
+            pad=self.pad,
+            seed=self.seed,
+            apply_rht_inverse=apply_rht_inverse,
+            out_dtype=out_dtype,
         )
 
     def memory_bytes(self, include_bias: bool = True) -> int:
@@ -337,7 +415,7 @@ class PackedE8Linear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
         xp = F.pad(x, (0, self.pad)) if self.pad else x
-        x_rot = rht_forward(xp, block_size=self.group_size, seed=self.seed)
+        x_rot = rht_forward(xp, block_size=self.group_size, seed=self.seed, keep_dtype=x.is_cuda)
 
         if x_rot.is_cuda and triton_available():
             m = x_rot.reshape(-1, x_rot.shape[-1]).shape[0]
@@ -361,17 +439,7 @@ class PackedE8Linear(nn.Module):
             bias = self.bias.to(x_rot.dtype) if self.bias is not None else None
             return F.linear(x_rot, w_rot, bias).to(orig_dtype)
 
-        w_rot = unpack_e8_tensor(
-            self.packed_weight,
-            self.scales,
-            bits=self.bits,
-            group_size=self.group_size,
-            orig_shape=(self.out_features, self.in_features),
-            pad=self.pad,
-            seed=self.seed,
-            apply_rht_inverse=False,
-            out_dtype=x_rot.dtype,
-        )
+        w_rot = self.unpack_weight(apply_rht_inverse=False, out_dtype=x_rot.dtype)
         bias = self.bias.to(x_rot.dtype) if self.bias is not None else None
         return F.linear(x_rot, w_rot, bias).to(orig_dtype)
 

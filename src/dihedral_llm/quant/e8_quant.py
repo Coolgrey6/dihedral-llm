@@ -214,16 +214,25 @@ def _get_rht_matrix(
     return q, q_t
 
 
-def rht_forward(x: torch.Tensor, block_size: int = 64, seed: int = 0) -> torch.Tensor:
+def rht_forward(
+    x: torch.Tensor,
+    block_size: int = 64,
+    seed: int = 0,
+    keep_dtype: bool = False,
+) -> torch.Tensor:
     """Apply blockwise Randomized Walsh-Hadamard Transform via cached matmul (orthogonal)."""
     if x.shape[-1] % block_size != 0:
         raise ValueError(f"Last dim {x.shape[-1]} must be divisible by block_size {block_size}")
     orig_shape = x.shape
     orig_dtype = x.dtype
-    q, _ = _get_rht_matrix(block_size, seed, x.device, torch.float32)
-    xb = x.float().reshape(*orig_shape[:-1], orig_shape[-1] // block_size, block_size)
+    use_native = keep_dtype and orig_dtype in (torch.float16, torch.bfloat16)
+    compute_dtype = orig_dtype if use_native else torch.float32
+    q, _ = _get_rht_matrix(block_size, seed, x.device, compute_dtype)
+    xb = (x if use_native else x.float()).reshape(
+        *orig_shape[:-1], orig_shape[-1] // block_size, block_size
+    )
     yb = torch.matmul(xb, q)
-    return yb.reshape(orig_shape).to(orig_dtype)
+    return yb.reshape(orig_shape) if use_native else yb.reshape(orig_shape).to(orig_dtype)
 
 
 def rht_inverse(x: torch.Tensor, block_size: int = 64, seed: int = 0) -> torch.Tensor:

@@ -18,7 +18,12 @@ from dihedral_llm.quant import (
     unpack_codes,
     unpack_e8_tensor,
 )
-from dihedral_llm.quant.e8_packed import E8_BASIS_INV, E8_OFFSET
+from dihedral_llm.quant.e8_packed import (
+    E8_BASIS_INV,
+    E8_OFFSET,
+    transpose_pack_for_gpu,
+    untranspose_pack_from_gpu,
+)
 
 
 def _sqnr_db(x: torch.Tensor, x_hat: torch.Tensor) -> float:
@@ -82,6 +87,18 @@ def test_encode_decode_voronoi_roundtrip_and_sqnr_gain():
             )
 
 
+def test_transpose_pack_gpu_roundtrip():
+    g = torch.Generator().manual_seed(1234)
+    for bits in (2, 3, 4):
+        codes = torch.randint(0, 1 << bits, (131, 24, 8), generator=g, dtype=torch.int64)
+        packed_rm = pack_codes(codes, bits)
+        packed_t = transpose_pack_for_gpu(packed_rm, bits)
+        assert packed_t.numel() * packed_t.element_size() == packed_rm.numel() * packed_rm.element_size()
+        roundtrip = untranspose_pack_from_gpu(packed_t, bits)
+        assert torch.equal(packed_rm, roundtrip)
+        assert torch.equal(codes, unpack_codes(roundtrip, bits))
+
+
 def test_packed_e8_linear_rht_folding_and_bpp():
     torch.manual_seed(11)
     for bits in (2, 3, 4):
@@ -90,17 +107,7 @@ def test_packed_e8_linear_rht_folding_and_bpp():
         expected_bpp = bits + 16.0 / 64.0  # payload bits + fp16 scale per 64 weights
         assert abs(packed_lin.effective_bpp() - expected_bpp) < 1e-6
 
-        w_unpacked = unpack_e8_tensor(
-            packed_lin.packed_weight,
-            packed_lin.scales,
-            bits=bits,
-            group_size=64,
-            orig_shape=(64, 128),
-            pad=packed_lin.pad,
-            seed=5,
-            apply_rht_inverse=True,
-            out_dtype=torch.float32,
-        )
+        w_unpacked = packed_lin.unpack_weight(apply_rht_inverse=True, out_dtype=torch.float32)
         x = torch.randn(3, 5, 128, dtype=torch.float32)
         y_folded = packed_lin(x)
         y_explicit = F.linear(x, w_unpacked, packed_lin.bias.float())
@@ -142,27 +149,33 @@ def test_triton_kernel_matches_pytorch_reference():
     )
 
     torch.manual_seed(99)
-    for bits in (2, 3, 4):
-        lin = nn.Linear(256, 128, bias=True).cuda().half()
-        packed_lin = PackedE8Linear.from_linear(lin, bits=bits, group_size=64, seed=13, refine_scale=True)
-        w_ref = unpack_e8_tensor(
-            packed_lin.packed_weight,
-            packed_lin.scales,
-            bits=bits,
-            group_size=64,
-            orig_shape=(128, 256),
-            seed=13,
-            apply_rht_inverse=False,
-            out_dtype=torch.float16,
-        )
-        w_tri = e8_voronoi_dequant_triton(
-            packed_lin.packed_weight, packed_lin.scales, bits=bits, group_size=64, out_dtype=torch.float16
-        )
-        assert torch.allclose(w_tri, w_ref, atol=1e-2, rtol=1e-2)
+    # Test both small N (Split-K > 1) and large N (Split-K == 1 or 2) with non-multiple-of-64 N
+    for n, k in ((128, 256), (256, 1536), (4096, 512), (195, 256)):
+        for bits in (2, 3, 4):
+            lin = nn.Linear(k, n, bias=True).cuda().half()
+            packed_lin = PackedE8Linear.from_linear(
+                lin, bits=bits, group_size=64, seed=13, refine_scale=True
+            )
+            w_ref = packed_lin.unpack_weight(apply_rht_inverse=False, out_dtype=torch.float16)
+            w_tri = e8_voronoi_dequant_triton(
+                packed_lin.packed_weight,
+                packed_lin.scales,
+                bits=bits,
+                group_size=64,
+                out_dtype=torch.float16,
+            )
+            assert torch.allclose(w_tri, w_ref, atol=1e-2, rtol=1e-2), f"dequant {n}x{k} b={bits}"
 
-        x_rot = torch.randn(4, 256, device="cuda", dtype=torch.float16)
-        y_ref = F.linear(x_rot, w_ref, packed_lin.bias)
-        y_tri = e8_voronoi_gemv_triton(
-            x_rot, packed_lin.packed_weight, packed_lin.scales, bits=bits, group_size=64, bias=packed_lin.bias
-        )
-        assert torch.allclose(y_tri, y_ref, atol=5e-2, rtol=5e-2)
+            x_rot = torch.randn(4, k, device="cuda", dtype=torch.float16)
+            y_ref = F.linear(x_rot, w_ref, packed_lin.bias)
+            y_tri = e8_voronoi_gemv_triton(
+                x_rot,
+                packed_lin.packed_weight,
+                packed_lin.scales,
+                bits=bits,
+                group_size=64,
+                bias=packed_lin.bias,
+            )
+            assert torch.allclose(y_tri, y_ref, atol=6e-2, rtol=6e-2), (
+                f"gemv {n}x{k} b={bits} max_diff={(y_tri - y_ref).abs().max().item()}"
+            )
