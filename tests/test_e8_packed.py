@@ -103,7 +103,9 @@ def test_packed_e8_linear_rht_folding_and_bpp():
     torch.manual_seed(11)
     for bits in (2, 3, 4):
         lin = nn.Linear(128, 64, bias=True).float()
-        packed_lin = PackedE8Linear.from_linear(lin, bits=bits, group_size=64, seed=5, refine_scale=True)
+        packed_lin = PackedE8Linear.from_linear(
+            lin, bits=bits, group_size=64, seed=5, refine_scale=True, codec="voronoi"
+        )
         expected_bpp = bits + 16.0 / 64.0  # payload bits + fp16 scale per 64 weights
         assert abs(packed_lin.effective_bpp() - expected_bpp) < 1e-6
 
@@ -154,7 +156,7 @@ def test_triton_kernel_matches_pytorch_reference():
         for bits in (2, 3, 4):
             lin = nn.Linear(k, n, bias=True).cuda().half()
             packed_lin = PackedE8Linear.from_linear(
-                lin, bits=bits, group_size=64, seed=13, refine_scale=True
+                lin, bits=bits, group_size=64, seed=13, refine_scale=True, codec="voronoi"
             )
             w_ref = packed_lin.unpack_weight(apply_rht_inverse=False, out_dtype=torch.float16)
             w_tri = e8_voronoi_dequant_triton(

@@ -101,13 +101,14 @@ def bench_single_layers(
     bits_list: List[int],
     device: torch.device,
     group_size: int = 64,
+    codec: str = "e8p",
     warmup: int = 10,
     iters: int = 50,
 ) -> List[Dict[str, object]]:
     results: List[Dict[str, object]] = []
     dtype = torch.float16 if device.type in ("cuda", "mps") else torch.float32
 
-    print(f"\n## Single-Layer Decode Benchmark (M=1, device={device}, triton={triton_available()})")
+    print(f"\n## Single-Layer Decode Benchmark (M=1, codec={codec}, device={device}, triton={triton_available()})")
     print("| Shape (N×K) | Format | Weight MB | Ratio | Latency ms | Eff. BW (GB/s) | Speedup |")
     print("|---|---|---:|---:|---:|---:|---:|")
 
@@ -143,7 +144,9 @@ def bench_single_layers(
         )
 
         for b in bits_list:
-            plin = PackedE8Linear.from_linear(lin, bits=b, group_size=group_size, refine_scale=False)
+            plin = PackedE8Linear.from_linear(
+                lin, bits=b, group_size=group_size, refine_scale=False, codec=codec
+            )
             w_bytes = plin.memory_bytes(include_bias=False)
             ratio = fp16_bytes / w_bytes
             for _ in range(warmup):
@@ -179,6 +182,7 @@ def bench_model_energy(
     bits_list: List[int],
     device: torch.device,
     group_size: int = 64,
+    codec: str = "e8p",
     gen_tokens: int = 128,
     runs: int = 3,
 ) -> List[Dict[str, object]]:
@@ -189,7 +193,7 @@ def bench_model_energy(
     tok = AutoTokenizer.from_pretrained(model_name)
     inp = tok(prompt, return_tensors="pt").to(device)
 
-    print(f"\n## End-to-End Model VRAM, Throughput & GPU Energy ({model_name})")
+    print(f"\n## End-to-End Model VRAM, Throughput & GPU Energy ({model_name}, codec={codec})")
     print("| Format | VRAM Alloc (MB) | Peak VRAM (MB) | tok/s | Avg Power (W) | J/token | Wh/1K tok |")
     print("|---|---:|---:|---:|---:|---:|---:|")
 
@@ -207,7 +211,7 @@ def bench_model_energy(
         if mode != "fp16":
             bits = int(mode.split("_")[1].rstrip("b"))
             pack_stats = pack_model_linear_weights(
-                model, bits=bits, group_size=group_size, refine_scale=True
+                model, bits=bits, group_size=group_size, refine_scale=True, codec=codec
             )
 
         if device.type == "cuda":
@@ -279,7 +283,8 @@ def bench_model_energy(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark packed E8 Voronoi kernels & GPU energy.")
     parser.add_argument("--model", type=str, default="Qwen/Qwen2.5-1.5B-Instruct")
-    parser.add_argument("--bits", type=int, nargs="+", default=[3, 4])
+    parser.add_argument("--bits", type=int, nargs="+", default=[2, 3, 4])
+    parser.add_argument("--codec", type=str, choices=["e8p", "voronoi"], default="e8p")
     parser.add_argument("--group-size", type=int, default=64)
     parser.add_argument("--gen-tokens", type=int, default=128)
     parser.add_argument("--runs", type=int, default=3)
@@ -292,16 +297,27 @@ def main() -> None:
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
         "triton_available": triton_available(),
+        "codec": args.codec,
         "bits": args.bits,
         "group_size": args.group_size,
         "layers": bench_single_layers(
-            [(256, 1536), (4096, 4096), (11008, 4096)], args.bits, device, args.group_size
+            [(256, 1536), (4096, 4096), (11008, 4096)],
+            args.bits,
+            device,
+            args.group_size,
+            codec=args.codec,
         ),
     }
     if not args.layers_only:
         payload["model"] = args.model
         payload["end_to_end"] = bench_model_energy(
-            args.model, args.bits, device, args.group_size, args.gen_tokens, args.runs
+            args.model,
+            args.bits,
+            device,
+            args.group_size,
+            codec=args.codec,
+            gen_tokens=args.gen_tokens,
+            runs=args.runs,
         )
 
     if args.out:

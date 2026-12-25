@@ -30,6 +30,8 @@ from .e8_triton import (
     e8_voronoi_gemv_triton,
     triton_available,
 )
+from .e8p_codec import pack_e8p_weight, unpack_e8p_weight
+from .e8p_triton import e8p_dequant_triton, e8p_gemv_triton
 
 # Empirically calibrated Voronoi scale factors s_b for z = (x_rot / rms) * s_b
 E8_VORONOI_SCALE: Dict[int, float] = {
@@ -318,7 +320,11 @@ def untranspose_pack_from_gpu(packed_t: torch.Tensor, bits: int) -> torch.Tensor
 
 
 class PackedE8Linear(nn.Module):
-    """Drop-in replacement for nn.Linear storing coalesced bit-packed E8 Voronoi weights.
+    """Drop-in replacement for nn.Linear storing coalesced bit-packed E8 weights.
+
+    Supports two codecs:
+      - codec='e8p' (default): 2 KiB L1-resident E8P / Residual-E8 LUT decode (~15-20x less ALU)
+      - codec='voronoi': zero-LUT online Conway-Sloane E8/2^b E8 Voronoi decode
 
     Applies exact RHT activation folding: y = rht_forward(x) @ W_rot^T (+ bias),
     so the weight matrix is never inverse-rotated during inference.
@@ -335,15 +341,24 @@ class PackedE8Linear(nn.Module):
         seed: int = 0,
         pad: int = 0,
         bias: Optional[torch.Tensor] = None,
+        packed_aux: Optional[torch.Tensor] = None,
+        codec: str = "e8p",
     ) -> None:
         super().__init__()
+        if codec not in ("e8p", "voronoi"):
+            raise ValueError(f"Unknown codec={codec!r}; expected 'e8p' or 'voronoi'")
         self.in_features = in_features
         self.out_features = out_features
         self.bits = bits
         self.group_size = group_size
         self.seed = seed
         self.pad = pad
+        self.codec = codec
         self.register_buffer("packed_weight", packed_weight.contiguous())
+        if packed_aux is not None:
+            self.register_buffer("packed_aux", packed_aux.contiguous())
+        else:
+            self.register_buffer("packed_aux", None)
         self.register_buffer("scales", scales.contiguous())
         if bias is not None:
             self.register_buffer("bias", bias.detach().to(torch.float16).contiguous())
@@ -358,7 +373,31 @@ class PackedE8Linear(nn.Module):
         group_size: int = 64,
         seed: int = 0,
         refine_scale: bool = True,
+        codec: str = "e8p",
     ) -> "PackedE8Linear":
+        if codec == "e8p":
+            with torch.no_grad():
+                primary_t, aux_t, scales_t, _, pad = pack_e8p_weight(
+                    linear.weight.data,
+                    bits=bits,
+                    group_size=group_size,
+                    seed=seed,
+                    refine_scale=refine_scale,
+                )
+                bias = linear.bias.data if linear.bias is not None else None
+            return cls(
+                in_features=linear.in_features,
+                out_features=linear.out_features,
+                packed_weight=primary_t,
+                packed_aux=aux_t,
+                scales=scales_t,
+                bits=bits,
+                group_size=group_size,
+                seed=seed,
+                pad=pad,
+                bias=bias,
+                codec="e8p",
+            )
         if bits == 3 and (group_size % 32 != 0):
             raise ValueError(f"3-bit coalesced packing requires group_size % 32 == 0, got {group_size}")
         with torch.no_grad():
@@ -382,12 +421,26 @@ class PackedE8Linear(nn.Module):
             seed=seed,
             pad=pad,
             bias=bias,
+            codec="voronoi",
         )
 
     def unpack_weight(
         self, apply_rht_inverse: bool = True, out_dtype: torch.dtype = torch.float16
     ) -> torch.Tensor:
         """Unpack stored coalesced weights back to float (N, K)."""
+        if self.codec == "e8p":
+            return unpack_e8p_weight(
+                self.packed_weight,
+                self.packed_aux,
+                self.scales,
+                bits=self.bits,
+                group_size=self.group_size,
+                orig_shape=(self.out_features, self.in_features),
+                pad=self.pad,
+                seed=self.seed,
+                apply_rht_inverse=apply_rht_inverse,
+                out_dtype=out_dtype,
+            )
         packed_rm = untranspose_pack_from_gpu(self.packed_weight, self.bits)
         scales_rm = self.scales.transpose(0, 1).contiguous()
         return unpack_e8_tensor(
@@ -404,6 +457,8 @@ class PackedE8Linear(nn.Module):
 
     def memory_bytes(self, include_bias: bool = True) -> int:
         total = self.packed_weight.numel() * self.packed_weight.element_size()
+        if self.packed_aux is not None:
+            total += self.packed_aux.numel() * self.packed_aux.element_size()
         total += self.scales.numel() * self.scales.element_size()
         if include_bias and self.bias is not None:
             total += self.bias.numel() * self.bias.element_size()
@@ -419,6 +474,28 @@ class PackedE8Linear(nn.Module):
 
         if x_rot.is_cuda and triton_available():
             m = x_rot.reshape(-1, x_rot.shape[-1]).shape[0]
+            if self.codec == "e8p":
+                if m <= 16:
+                    out = e8p_gemv_triton(
+                        x_rot,
+                        self.packed_weight,
+                        self.packed_aux,
+                        self.scales,
+                        bits=self.bits,
+                        group_size=self.group_size,
+                        bias=self.bias,
+                    )
+                    return out.to(orig_dtype)
+                w_rot = e8p_dequant_triton(
+                    self.packed_weight,
+                    self.packed_aux,
+                    self.scales,
+                    bits=self.bits,
+                    group_size=self.group_size,
+                    out_dtype=x_rot.dtype,
+                )
+                bias = self.bias.to(x_rot.dtype) if self.bias is not None else None
+                return F.linear(x_rot, w_rot, bias).to(orig_dtype)
             if m <= 16:
                 out = e8_voronoi_gemv_triton(
                     x_rot,
@@ -446,7 +523,8 @@ class PackedE8Linear(nn.Module):
     def extra_repr(self) -> str:
         return (
             f"in_features={self.in_features}, out_features={self.out_features}, "
-            f"bits={self.bits}, group_size={self.group_size}, bpp={self.effective_bpp():.2f}"
+            f"bits={self.bits}, group_size={self.group_size}, codec={self.codec!r}, "
+            f"bpp={self.effective_bpp():.2f}"
         )
 
 
@@ -465,6 +543,7 @@ def pack_model_linear_weights(
     exclude: Sequence[str] = ("lm_head",),
     seed: int = 42,
     refine_scale: bool = True,
+    codec: str = "e8p",
 ) -> Dict[str, float]:
     """Replace eligible nn.Linear layers in-place with real bit-packed PackedE8Linear."""
     exclude_set = set(exclude)
@@ -490,6 +569,7 @@ def pack_model_linear_weights(
             group_size=group_size,
             seed=seed + idx,
             refine_scale=refine_scale,
+            codec=codec,
         )
         packed_bytes += packed_mod.memory_bytes(include_bias=True)
         _set_submodule(model, name, packed_mod)
