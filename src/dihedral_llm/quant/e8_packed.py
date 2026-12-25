@@ -652,3 +652,159 @@ def pack_model_linear_weights(
         "compression_ratio": round(ratio, 3),
         "effective_bpp": round(eff_bpp, 3),
     }
+
+
+def extract_submodules(model: nn.Module, names: Sequence[str]) -> Dict[str, nn.Module]:
+    """Return a dict mapping dotted module paths to their current submodule objects."""
+    by_name = dict(model.named_modules())
+    extracted: Dict[str, nn.Module] = {}
+    for name in names:
+        if name not in by_name:
+            raise KeyError(f"Submodule {name!r} not found in model")
+        extracted[name] = by_name[name]
+    return extracted
+
+
+def install_submodules(
+    model: nn.Module,
+    layer_map: Dict[str, nn.Module],
+    target_device: Optional[torch.device] = None,
+) -> None:
+    """Install a mapping of dotted module paths into `model` in-place, optionally moving to device."""
+    for name, mod in layer_map.items():
+        if target_device is not None:
+            mod.to(target_device)
+        _set_submodule(model, name, mod)
+
+
+def save_packed_e8_layers(
+    model: nn.Module,
+    out_dir: str,
+    metadata: Optional[Dict[str, object]] = None,
+) -> Dict[str, object]:
+    """Save only the PackedE8Linear layers of `model` to a compact safetensors bundle + manifest.
+
+    Uses zero-copy `uint16 -> int16` view for universal safetensors compatibility across versions.
+    Falls back to `torch.save` only if `safetensors` is unavailable.
+    """
+    import json
+    from pathlib import Path
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    tensors: Dict[str, torch.Tensor] = {}
+    layers_meta: Dict[str, Dict[str, object]] = {}
+    total_bytes = 0
+
+    for name, mod in model.named_modules():
+        if not isinstance(mod, PackedE8Linear):
+            continue
+        pw = mod.packed_weight.detach().cpu().contiguous()
+        weight_is_uint16 = pw.dtype == torch.uint16
+        tensors[f"{name}.packed_weight"] = pw.view(torch.int16) if weight_is_uint16 else pw
+        total_bytes += pw.numel() * pw.element_size()
+
+        has_aux = mod.packed_aux is not None
+        if has_aux and mod.packed_aux is not None:
+            pa = mod.packed_aux.detach().cpu().contiguous()
+            tensors[f"{name}.packed_aux"] = pa
+            total_bytes += pa.numel() * pa.element_size()
+
+        sc = mod.scales.detach().cpu().contiguous()
+        tensors[f"{name}.scales"] = sc
+        total_bytes += sc.numel() * sc.element_size()
+
+        has_bias = mod.bias is not None
+        if has_bias and mod.bias is not None:
+            bi = mod.bias.detach().cpu().contiguous()
+            tensors[f"{name}.bias"] = bi
+            total_bytes += bi.numel() * bi.element_size()
+
+        layers_meta[name] = {
+            "in_features": int(mod.in_features),
+            "out_features": int(mod.out_features),
+            "bits": int(mod.bits),
+            "group_size": int(mod.group_size),
+            "seed": int(mod.seed),
+            "pad": int(mod.pad),
+            "codec": str(mod.codec),
+            "has_aux": has_aux,
+            "has_bias": has_bias,
+            "weight_is_uint16": weight_is_uint16,
+        }
+
+    if not layers_meta:
+        raise ValueError("No PackedE8Linear layers found to save.")
+
+    try:
+        from safetensors.torch import save_file
+
+        weights_file = "e8p_layers.safetensors"
+        save_file(tensors, str(out_path / weights_file))
+        fmt = "safetensors"
+    except ImportError:
+        weights_file = "e8p_layers.pt"
+        torch.save(tensors, str(out_path / weights_file))
+        fmt = "torch"
+
+    manifest: Dict[str, object] = {
+        "version": 1,
+        "format": fmt,
+        "weights_file": weights_file,
+        "n_layers": len(layers_meta),
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024.0 * 1024.0), 2),
+        "metadata": dict(metadata or {}),
+        "layers": layers_meta,
+    }
+    (out_path / "e8p_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
+def load_packed_e8_layers(
+    in_dir: str,
+    device: str | torch.device = "cpu",
+) -> Tuple[Dict[str, PackedE8Linear], Dict[str, object]]:
+    """Load a compact PackedE8Linear bundle saved by `save_packed_e8_layers`."""
+    import json
+    from pathlib import Path
+
+    in_path = Path(in_dir)
+    manifest = json.loads((in_path / "e8p_manifest.json").read_text(encoding="utf-8"))
+    weights_path = str(in_path / str(manifest["weights_file"]))
+    fmt = str(manifest.get("format", "safetensors"))
+    dev = torch.device(device)
+
+    if fmt == "safetensors":
+        from safetensors.torch import load_file
+
+        tensors = load_file(weights_path, device=str(dev))
+    else:
+        tensors = torch.load(weights_path, map_location=dev, weights_only=True)
+
+    layers_meta = manifest["layers"]
+    layer_map: Dict[str, PackedE8Linear] = {}
+    for name, spec in layers_meta.items():
+        pw = tensors[f"{name}.packed_weight"]
+        if spec.get("weight_is_uint16"):
+            pw = pw.view(torch.uint16)
+        pa = tensors[f"{name}.packed_aux"] if spec.get("has_aux") else None
+        sc = tensors[f"{name}.scales"]
+        bi = tensors[f"{name}.bias"] if spec.get("has_bias") else None
+        mod = PackedE8Linear(
+            in_features=int(spec["in_features"]),
+            out_features=int(spec["out_features"]),
+            packed_weight=pw,
+            packed_aux=pa,
+            scales=sc,
+            bits=int(spec["bits"]),
+            group_size=int(spec["group_size"]),
+            seed=int(spec["seed"]),
+            pad=int(spec["pad"]),
+            bias=bi,
+            codec=str(spec["codec"]),
+        ).to(dev)
+        layer_map[name] = mod
+
+    return layer_map, manifest

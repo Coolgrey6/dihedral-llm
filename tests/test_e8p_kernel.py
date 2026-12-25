@@ -11,9 +11,13 @@ from dihedral_llm.quant import (
     decode_e8_root_8bit,
     decode_e8p_16bit,
     encode_e8p_16bit,
+    extract_submodules,
+    install_submodules,
+    load_packed_e8_layers,
     pack_e8p_weight,
     pack_model_linear_weights,
     quantize_scalar_rtn,
+    save_packed_e8_layers,
     triton_available,
     unpack_e8p_weight,
 )
@@ -174,3 +178,48 @@ def test_e8p_triton_matches_pytorch_reference():
             assert torch.allclose(y_tri, y_ref, atol=6e-2, rtol=6e-2), (
                 f"gemv {n}x{k} b={bits} max_diff={(y_tri - y_ref).abs().max().item()}"
             )
+
+
+def test_e8p_save_load_swap_roundtrip(tmp_path):
+    for bits in (2, 3, 4):
+        torch.manual_seed(99 + bits)
+        base = nn.Sequential(
+            nn.Linear(64, 64, bias=True),
+            nn.GELU(),
+            nn.Linear(64, 128, bias=False),
+        ).eval()
+        orig_copy = nn.Sequential(
+            nn.Linear(64, 64, bias=True),
+            nn.GELU(),
+            nn.Linear(64, 128, bias=False),
+        ).eval()
+        orig_copy.load_state_dict(base.state_dict())
+
+        x = torch.randn(2, 64)
+        with torch.no_grad():
+            y_fp = orig_copy(x)
+
+        pack_model_linear_weights(
+            base, bits=bits, group_size=64, refine_scale=False, codec="e8p", exclude=()
+        )
+        with torch.no_grad():
+            y_packed = base(x)
+
+        out_dir = tmp_path / f"e8p_{bits}b"
+        manifest = save_packed_e8_layers(base, str(out_dir), metadata={"bits": bits})
+        assert manifest["n_layers"] == 2
+
+        loaded_map, loaded_manifest = load_packed_e8_layers(str(out_dir), device="cpu")
+        assert loaded_manifest["metadata"]["bits"] == bits
+        assert set(loaded_map.keys()) == {"0", "2"}
+
+        fp_layers = extract_submodules(orig_copy, ["0", "2"])
+        install_submodules(orig_copy, loaded_map, target_device=torch.device("cpu"))
+        with torch.no_grad():
+            y_reloaded = orig_copy(x)
+        assert torch.allclose(y_packed, y_reloaded, atol=0.0, rtol=0.0)
+
+        install_submodules(orig_copy, fp_layers, target_device=torch.device("cpu"))
+        with torch.no_grad():
+            y_restored = orig_copy(x)
+        assert torch.allclose(y_fp, y_restored, atol=0.0, rtol=0.0)
