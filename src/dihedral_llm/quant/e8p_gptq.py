@@ -1,0 +1,521 @@
+"""Block-8 Hessian-calibrated GPTQ / LDLQ for 2 KiB L1-resident E8P packed weights.
+
+Performs exact block-8 Cholesky error feedback in the RHT-rotated domain:
+  H_rot = Q^T H_raw Q,  P = H_rot^{-1} = R^T R  (R upper triangular)
+  E_b = (W_b - Q_b) @ R_{bb}^{-1},  W_{>b} -= E_b @ R_{b, >b}
+
+Because the output is a standard `PackedE8Linear(..., codec='e8p')`, GPTQ-calibrated
+2-bit and 3-bit checkpoints use the exact same Triton CUDA kernels, VRAM footprint,
+safetensors bundle format, and HF ZeroGPU Arena with zero runtime overhead.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+
+from .e8_packed import PackedE8Linear, _set_submodule
+from .e8_quant import _pad_to_multiple, rht_forward
+from .e8p_codec import E8P_REFINE_MULTS, E8P_SCALE, _encode_e8p_bits, _to_signed_int32
+
+
+def rotate_hessian(
+    h_raw: torch.Tensor, group_size: int = 64, seed: int = 0
+) -> Tuple[torch.Tensor, int]:
+    """Compute exact rotated Hessian H_rot = Q^T H_raw Q (symmetrized float32).
+
+    If K is not a multiple of `group_size`, pads H_raw to K_pad x K_pad with an identity
+    block on the padded tail so Cholesky stays well-conditioned.
+    """
+    if h_raw.ndim != 2 or h_raw.shape[0] != h_raw.shape[1]:
+        raise ValueError(f"Expected square 2D Hessian, got {tuple(h_raw.shape)}")
+    k = int(h_raw.shape[0])
+    hf = h_raw.float()
+    rem = k % group_size
+    pad = (group_size - rem) if rem != 0 else 0
+    if pad:
+        k_pad = k + pad
+        hp = torch.eye(k_pad, dtype=torch.float32, device=hf.device)
+        hp[:k, :k] = hf
+        hf = hp
+    # Right-multiply by Q, then left-multiply by Q^T via right-multiply of transpose
+    a = rht_forward(hf, block_size=group_size, seed=seed)
+    h_rot = rht_forward(a.transpose(0, 1).contiguous(), block_size=group_size, seed=seed).transpose(
+        0, 1
+    ).contiguous()
+    h_rot = 0.5 * (h_rot + h_rot.transpose(0, 1))
+    return h_rot, pad
+
+
+def compute_gptq_cholesky(h_rot: torch.Tensor, damp: float = 0.01) -> torch.Tensor:
+    """Compute upper-triangular R such that R^T R = (H_rot + lambda * I)^{-1}."""
+    hf = h_rot.float()
+    k = int(hf.shape[0])
+    diag_mean = hf.diagonal().mean().clamp_min(1e-8)
+    eye = torch.eye(k, dtype=torch.float32, device=hf.device)
+
+    dead = hf.diagonal() <= 0
+    if dead.any():
+        hf = hf.clone()
+        hf[dead, dead] = diag_mean
+
+    last_info = 0
+    for d in (damp, 0.05, 0.1, 0.25, 0.5, 1.0):
+        hd = hf + (d * diag_mean) * eye
+        l_mat, info = torch.linalg.cholesky_ex(hd)
+        if int(info.item()) == 0:
+            h_inv = torch.cholesky_inverse(l_mat)
+            h_inv = 0.5 * (h_inv + h_inv.transpose(0, 1))
+            l_inv, info2 = torch.linalg.cholesky_ex(h_inv)
+            if int(info2.item()) == 0:
+                return l_inv.transpose(0, 1).contiguous()
+            last_info = int(info2.item())
+        else:
+            last_info = int(info.item())
+
+    # Guaranteed safe fallback: diagonal inverse Cholesky
+    inv_sqrt = (hf.diagonal().clamp_min(1e-8) + max(damp, 0.01) * diag_mean).rsqrt()
+    return torch.diag(inv_sqrt)
+
+
+def _select_group_scale(
+    w_group: torch.Tensor, bits: int, refine_scale: bool
+) -> torch.Tensor:
+    """Choose per-row group scale s_g (N, 1) minimizing MSE on the compensated group slice."""
+    n, g = w_group.shape
+    rms = w_group.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+    s_base = E8P_SCALE[bits] / rms
+    if not refine_scale:
+        return s_base
+
+    best_s = s_base
+    best_mse: Optional[torch.Tensor] = None
+    for m in E8P_REFINE_MULTS:
+        s_cand = s_base / m
+        z8 = (w_group * s_cand).reshape(n, g // 8, 8)
+        _, _, q8 = _encode_e8p_bits(z8, bits)
+        w_hat = q8.reshape(n, g) / s_cand
+        mse = (w_group - w_hat).pow(2).mean(dim=-1, keepdim=True)
+        if best_mse is None:
+            best_mse = mse
+            best_s = s_cand
+        else:
+            better = mse < best_mse
+            best_mse = torch.where(better, mse, best_mse)
+            best_s = torch.where(better, s_cand, best_s)
+    return best_s
+
+
+def pack_e8p_gptq_weight(
+    w: torch.Tensor,
+    h_raw: torch.Tensor,
+    bits: int = 3,
+    group_size: int = 64,
+    seed: int = 0,
+    damp: float = 0.01,
+    refine_scale: bool = True,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, Tuple[int, int], int, Dict[str, float]]:
+    """Quantize and pack a 2D (N, K) linear weight using exact Block-8 GPTQ + E8P.
+
+    Returns (primary_t, aux_t, scales_t, orig_shape, pad, metrics).
+    """
+    if w.ndim != 2:
+        raise ValueError(f"Expected 2D weight (N, K), got {tuple(w.shape)}")
+    if group_size % 8 != 0:
+        raise ValueError(f"group_size must be a multiple of 8, got {group_size}")
+    if bits not in E8P_SCALE:
+        raise ValueError(f"Unsupported bits={bits}; expected one of {sorted(E8P_SCALE)}")
+
+    orig_shape = (int(w.shape[0]), int(w.shape[1]))
+    dev = w.device
+    wp, pad = _pad_to_multiple(w.float(), group_size)
+    n, k_pad = wp.shape
+    w_rot = rht_forward(wp, block_size=group_size, seed=seed).clone()
+    w_rot_orig = w_rot.clone()
+
+    h_rot, h_pad = rotate_hessian(h_raw.to(device=dev), group_size=group_size, seed=seed)
+    if h_pad != pad or h_rot.shape[0] != k_pad:
+        raise ValueError(
+            f"Hessian dim {tuple(h_raw.shape)} does not match weight in_features={orig_shape[1]}"
+        )
+    r_mat = compute_gptq_cholesky(h_rot, damp=damp)
+
+    k8 = k_pad // 8
+    n_groups = k_pad // group_size
+    blocks_per_group = group_size // 8
+
+    primary_dtype = torch.uint16 if bits in (2, 3) else torch.int32
+    primary_t = torch.empty((k8, n), dtype=primary_dtype, device=dev)
+    aux_t = torch.empty((k8, n), dtype=torch.uint8, device=dev) if bits == 3 else None
+    scales_t = torch.empty((n_groups, n), dtype=torch.float16, device=dev)
+
+    # Track exact Hessian-weighted loss proxy (diag(H_rot) * err^2 or full trace)
+    q_gptq_full = torch.empty_like(w_rot)
+    for g_idx in range(n_groups):
+        g0 = g_idx * group_size
+        g1 = g0 + group_size
+        w_g = w_rot[:, g0:g1].clone()
+        s_g = _select_group_scale(w_g, bits=bits, refine_scale=refine_scale)
+        scales_t[g_idx] = (1.0 / s_g).squeeze(-1).to(torch.float16)
+
+        e_group = torch.empty((n, group_size), dtype=torch.float32, device=dev)
+        for b in range(blocks_per_group):
+            lb0 = b * 8
+            lb1 = lb0 + 8
+            j0 = g0 + lb0
+            j1 = j0 + 8
+            blk8 = j0 // 8
+
+            w_blk = w_g[:, lb0:lb1]
+            c1_b, c2_b, q_b = _encode_e8p_bits(w_blk * s_g, bits)
+            q_blk = q_b / s_g
+            q_gptq_full[:, j0:j1] = q_blk
+
+            if bits in (2, 3):
+                primary_t[blk8] = c1_b.to(torch.uint16)
+                if aux_t is not None and c2_b is not None:
+                    aux_t[blk8] = c2_b.to(torch.uint8)
+            else:
+                primary_t[blk8] = c1_b.to(torch.int32)
+
+            err = w_blk - q_blk
+            r_bb = r_mat[j0:j1, j0:j1]
+            e_b = torch.linalg.solve_triangular(r_bb, err, upper=True, left=False)
+            e_group[:, lb0:lb1] = e_b
+
+            if lb1 < group_size:
+                w_g[:, lb1:].addmm_(e_b, r_mat[j0:j1, j1:g1], beta=1.0, alpha=-1.0)
+
+        if g1 < k_pad:
+            w_rot[:, g1:].addmm_(e_group, r_mat[g0:g1, g1:], beta=1.0, alpha=-1.0)
+
+    # Compare Hessian-weighted output error vs RTN (using same scale heuristic)
+    with torch.no_grad():
+        # Exact H-error = sum((dw @ H_rot) * dw)
+        dw_gptq = q_gptq_full - w_rot_orig
+        err_gptq = float(((dw_gptq @ h_rot) * dw_gptq).sum().item())
+        w_g_all = w_rot_orig.reshape(n, n_groups, group_size)
+        rms_all = w_g_all.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+        s_rtn = E8P_SCALE[bits] / rms_all
+        _, _, q_rtn = _encode_e8p_bits((w_g_all * s_rtn).reshape(n, n_groups, blocks_per_group, 8), bits)
+        dw_rtn = (q_rtn.reshape(n, n_groups, group_size) / s_rtn).reshape(n, k_pad) - w_rot_orig
+        err_rtn = float(((dw_rtn @ h_rot) * dw_rtn).sum().item())
+
+    reduction_pct = (1.0 - err_gptq / max(err_rtn, 1e-18)) * 100.0
+    metrics = {
+        "h_err_rtn": err_rtn,
+        "h_err_gptq": err_gptq,
+        "h_err_reduction_pct": round(reduction_pct, 2),
+    }
+    return primary_t, aux_t, scales_t, orig_shape, pad, metrics
+
+
+def pack_linear_e8p_gptq(
+    linear: nn.Linear,
+    h_raw: torch.Tensor,
+    bits: int = 3,
+    group_size: int = 64,
+    seed: int = 0,
+    damp: float = 0.01,
+    refine_scale: bool = True,
+    target_device: Optional[torch.device] = None,
+) -> Tuple[PackedE8Linear, Dict[str, float]]:
+    """Replace an nn.Linear with a GPTQ-calibrated PackedE8Linear (codec='e8p')."""
+    dev = target_device if target_device is not None else linear.weight.device
+    with torch.no_grad():
+        w_src = linear.weight.data.to(device=dev)
+        primary_t, aux_t, scales_t, _, pad, metrics = pack_e8p_gptq_weight(
+            w_src,
+            h_raw.to(device=dev),
+            bits=bits,
+            group_size=group_size,
+            seed=seed,
+            damp=damp,
+            refine_scale=refine_scale,
+        )
+        bias = linear.bias.data.to(device=dev) if linear.bias is not None else None
+    mod = PackedE8Linear(
+        in_features=linear.in_features,
+        out_features=linear.out_features,
+        packed_weight=primary_t,
+        packed_aux=aux_t,
+        scales=scales_t,
+        bits=bits,
+        group_size=group_size,
+        seed=seed,
+        pad=pad,
+        bias=bias,
+        codec="e8p",
+    )
+    return mod, metrics
+
+
+def _find_decoder_layers(model: nn.Module) -> nn.ModuleList:
+    if hasattr(model, "model") and hasattr(model.model, "layers"):
+        return model.model.layers
+    if hasattr(model, "transformer") and hasattr(model.transformer, "h"):
+        return model.transformer.h
+    raise ValueError(f"Could not locate decoder layers on model type {type(model).__name__}")
+
+
+def _embed_and_norm_modules(model: nn.Module) -> List[nn.Module]:
+    mods: List[nn.Module] = []
+    if hasattr(model, "model"):
+        inner = model.model
+        for attr in ("embed_tokens", "rotary_emb", "norm"):
+            if hasattr(inner, attr) and getattr(inner, attr) is not None:
+                mods.append(getattr(inner, attr))
+    elif hasattr(model, "transformer"):
+        inner = model.transformer
+        for attr in ("wte", "wpe", "drop", "ln_f"):
+            if hasattr(inner, attr) and getattr(inner, attr) is not None:
+                mods.append(getattr(inner, attr))
+    return mods
+
+
+def calibrate_and_pack_model_e8p_gptq(
+    model: nn.Module,
+    calib_input_ids: Sequence[torch.Tensor],
+    bits: int = 3,
+    group_size: int = 64,
+    seed: int = 42,
+    damp: float = 0.01,
+    refine_scale: bool = True,
+    exclude: Sequence[str] = ("lm_head",),
+    target_device: Optional[torch.device] = None,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Sequentially calibrate and pack all eligible decoder nn.Linear layers via Block-8 GPTQ + E8P.
+
+    Memory-efficient: streams one decoder layer onto `target_device` at a time, deduplicates
+    shared input Hessians (q/k/v share 1 Hessian; gate/up share 1 Hessian), and updates
+    calibration hidden states through each quantized layer before calibrating the next.
+    """
+    was_training = model.training
+    model.eval()
+    work_dev = target_device if target_device is not None else next(model.parameters()).device
+    cpu_dev = torch.device("cpu")
+    layers = _find_decoder_layers(model)
+    exclude_set = set(exclude)
+
+    # Pre-index eligible global linear IDs to match pack_model_linear_weights seed convention
+    global_idx_map: Dict[str, int] = {}
+    for g_idx, (full_name, mod) in enumerate(model.named_modules()):
+        if isinstance(mod, nn.Linear):
+            global_idx_map[full_name] = g_idx
+
+    # Determine dotted prefix for decoder layers (e.g., "model.layers")
+    layers_prefix = "model.layers"
+    if hasattr(model, "transformer") and hasattr(model.transformer, "h"):
+        layers_prefix = "transformer.h"
+
+    # Step 1: Catch exact inputs/kwargs entering layers[0] via temporary wrapper
+    captured_inputs: List[torch.Tensor] = []
+    captured_kwargs: List[Dict[str, Any]] = []
+
+    class _Catcher(nn.Module):
+        def __init__(self, wrapped: nn.Module) -> None:
+            super().__init__()
+            self.wrapped = wrapped
+
+        def __getattr__(self, name: str) -> Any:
+            try:
+                return super().__getattr__(name)
+            except AttributeError:
+                return getattr(self.wrapped, name)
+
+        def forward(self, hidden_states: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+            captured_inputs.append(hidden_states.detach().cpu())
+            kw_cpu: Dict[str, Any] = {}
+            for k, v in kwargs.items():
+                if k in ("past_key_value", "past_key_values"):
+                    continue
+                if torch.is_tensor(v):
+                    kw_cpu[k] = v.detach().cpu()
+                elif isinstance(v, tuple) and all(torch.is_tensor(t) for t in v):
+                    kw_cpu[k] = tuple(t.detach().cpu() for t in v)
+                else:
+                    kw_cpu[k] = v
+            captured_kwargs.append(kw_cpu)
+            raise _StopCatch()
+
+    class _StopCatch(Exception):
+        pass
+
+    embed_mods = _embed_and_norm_modules(model)
+    for m in embed_mods:
+        m.to(work_dev)
+    orig_layer0 = layers[0].to(work_dev)
+    layers[0] = _Catcher(orig_layer0)
+    try:
+        with torch.no_grad():
+            for ids in calib_input_ids:
+                try:
+                    model(input_ids=ids.to(work_dev), use_cache=False)
+                except _StopCatch:
+                    pass
+    finally:
+        layers[0] = orig_layer0.to(cpu_dev)
+
+    if not captured_inputs:
+        raise RuntimeError("No calibration inputs captured entering layer 0.")
+
+    def _move_kwargs(kw: Dict[str, Any], dev: torch.device) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in kw.items():
+            if torch.is_tensor(v):
+                out[k] = v.to(dev)
+            elif isinstance(v, tuple) and all(torch.is_tensor(t) for t in v):
+                out[k] = tuple(t.to(dev) for t in v)
+            else:
+                out[k] = v
+        return out
+
+    # Step 2: Sequentially calibrate, quantize, and propagate hidden states layer-by-layer
+    t_total = time.perf_counter()
+    fp16_bytes = 0
+    packed_bytes = 0
+    n_params = 0
+    n_layers_quant = 0
+    sum_err_rtn = 0.0
+    sum_err_gptq = 0.0
+
+    for l_idx in range(len(layers)):
+        t_layer = time.perf_counter()
+        layer = layers[l_idx].to(work_dev)
+        linears: List[Tuple[str, str, nn.Linear]] = []
+        for sub_name, sub_mod in layer.named_modules():
+            if not isinstance(sub_mod, nn.Linear):
+                continue
+            leaf = sub_name.rsplit(".", 1)[-1]
+            full_name = f"{layers_prefix}.{l_idx}.{sub_name}"
+            if full_name in exclude_set or sub_name in exclude_set or leaf in exclude_set:
+                continue
+            linears.append((sub_name, full_name, sub_mod))
+
+        # Deduplicate Hessians by input tensor data_ptr within each forward call
+        hess_by_key: Dict[str, torch.Tensor] = {}
+        count_by_key: Dict[str, int] = {}
+        name_to_key: Dict[str, str] = {}
+        ptr_to_key: Dict[int, str] = {}
+        handles = []
+
+        def _make_hook(mod_name: str):
+            def _hook(_mod: nn.Module, inp: Tuple[Any, ...], _out: Any) -> None:
+                x = inp[0]
+                if not torch.is_tensor(x):
+                    return
+                ptr = int(x.data_ptr())
+                key = ptr_to_key.get(ptr)
+                if key is None:
+                    key = mod_name
+                    ptr_to_key[ptr] = key
+                name_to_key[mod_name] = key
+                xf = x.detach().reshape(-1, x.shape[-1]).float()
+                n_tok = int(xf.shape[0])
+                gram = xf.transpose(0, 1) @ xf
+                prev = hess_by_key.get(key)
+                if prev is None:
+                    hess_by_key[key] = gram
+                    count_by_key[key] = n_tok
+                else:
+                    prev.add_(gram)
+                    count_by_key[key] += n_tok
+
+            return _hook
+
+        for sub_name, _, sub_mod in linears:
+            handles.append(sub_mod.register_forward_hook(_make_hook(sub_name)))
+
+        with torch.no_grad():
+            for h_in, kw in zip(captured_inputs, captured_kwargs):
+                ptr_to_key.clear()
+                _ = layer(h_in.to(work_dev), **_move_kwargs(kw, work_dev))
+
+        for h in handles:
+            h.remove()
+
+        # Normalize accumulated Hessians
+        for key in list(hess_by_key.keys()):
+            hess_by_key[key].div_(max(count_by_key[key], 1))
+
+        # Quantize each linear layer in-place with Block-8 GPTQ + E8P
+        layer_rtn = 0.0
+        layer_gptq = 0.0
+        for sub_name, full_name, sub_mod in linears:
+            n_el = sub_mod.weight.numel()
+            n_params += n_el
+            fp16_bytes += n_el * 2 + (sub_mod.bias.numel() * 2 if sub_mod.bias is not None else 0)
+
+            h_key = name_to_key.get(sub_name)
+            h_raw = hess_by_key[h_key] if (h_key is not None and h_key in hess_by_key) else torch.eye(
+                sub_mod.in_features, dtype=torch.float32, device=work_dev
+            )
+            g_seed = seed + global_idx_map.get(full_name, l_idx * 16)
+            packed_mod, metrics = pack_linear_e8p_gptq(
+                sub_mod,
+                h_raw,
+                bits=bits,
+                group_size=group_size,
+                seed=g_seed,
+                damp=damp,
+                refine_scale=refine_scale,
+                target_device=work_dev,
+            )
+            packed_bytes += packed_mod.memory_bytes(include_bias=True)
+            layer_rtn += metrics["h_err_rtn"]
+            layer_gptq += metrics["h_err_gptq"]
+            _set_submodule(layer, sub_name, packed_mod)
+            n_layers_quant += 1
+
+        sum_err_rtn += layer_rtn
+        sum_err_gptq += layer_gptq
+
+        # Re-run quantized layer to produce calibrated inputs for layer l_idx + 1
+        next_inputs: List[torch.Tensor] = []
+        with torch.no_grad():
+            for h_in, kw in zip(captured_inputs, captured_kwargs):
+                out = layer(h_in.to(work_dev), **_move_kwargs(kw, work_dev))
+                h_out = out[0] if isinstance(out, tuple) else out
+                next_inputs.append(h_out.detach().cpu())
+        captured_inputs = next_inputs
+
+        del hess_by_key, count_by_key, ptr_to_key, name_to_key
+        if target_device is None:
+            layers[l_idx] = layer
+        else:
+            layers[l_idx] = layer.to(work_dev)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        if verbose:
+            red = (1.0 - layer_gptq / max(layer_rtn, 1e-18)) * 100.0
+            print(
+                f"  GPTQ-E8P {bits}b layer {l_idx + 1}/{len(layers)}: "
+                f"H-err {red:+.1f}% vs RTN ({time.perf_counter() - t_layer:.1f}s)",
+                flush=True,
+            )
+
+    if target_device is not None:
+        model.to(work_dev)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if was_training:
+        model.train()
+
+    fp16_mb = fp16_bytes / (1024.0 * 1024.0)
+    packed_mb = packed_bytes / (1024.0 * 1024.0)
+    total_red = (1.0 - sum_err_gptq / max(sum_err_rtn, 1e-18)) * 100.0
+    return {
+        "n_layers": float(n_layers_quant),
+        "n_params": float(n_params),
+        "fp16_mb": round(fp16_mb, 2),
+        "packed_mb": round(packed_mb, 2),
+        "compression_ratio": round(fp16_bytes / max(packed_bytes, 1), 3),
+        "effective_bpp": round(8.0 * packed_bytes / max(n_params, 1), 3),
+        "h_err_reduction_pct": round(total_red, 2),
+        "elapsed_sec": round(time.perf_counter() - t_total, 2),
+    }

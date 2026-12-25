@@ -11,6 +11,13 @@ from .e8p_codec import (
     pack_e8p_weight,
     unpack_e8p_weight,
 )
+from .e8p_gptq import (
+    calibrate_and_pack_model_e8p_gptq,
+    compute_gptq_cholesky,
+    pack_e8p_gptq_weight,
+    pack_linear_e8p_gptq,
+    rotate_hessian,
+)
 from .e8_packed import (
     E8_VORONOI_SCALE,
     PackedE8Linear,
@@ -55,6 +62,8 @@ __all__ = [
     "SCALAR_OPT_STEP",
     "PackedE8Linear",
     "QuantizedKVCache",
+    "calibrate_and_pack_model_e8p_gptq",
+    "compute_gptq_cholesky",
     "decode_e8_root_8bit",
     "decode_e8_voronoi_codes",
     "decode_e8p_16bit",
@@ -72,7 +81,9 @@ __all__ = [
     "nearest_e8_ball",
     "pack_codes",
     "pack_e8_tensor",
+    "pack_e8p_gptq_weight",
     "pack_e8p_weight",
+    "pack_linear_e8p_gptq",
     "pack_model_linear_weights",
     "quantize_e8_ball",
     "quantize_linear_weights",
@@ -80,6 +91,7 @@ __all__ = [
     "quantize_tensor",
     "rht_forward",
     "rht_inverse",
+    "rotate_hessian",
     "save_packed_e8_layers",
     "sigma3",
     "triton_available",
