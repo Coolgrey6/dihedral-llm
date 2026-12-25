@@ -396,24 +396,34 @@ def calibrate_and_pack_model_e8p_gptq(
                 continue
             linears.append((sub_name, full_name, sub_mod))
 
-        # Deduplicate Hessians by input tensor data_ptr within each forward call
+        # Group known shared-input projections explicitly (avoids CUDA data_ptr recycling aliasing)
+        def _hessian_group_key(mod_name: str) -> str:
+            leaf = mod_name.rsplit(".", 1)[-1]
+            if leaf in ("q_proj", "k_proj", "v_proj"):
+                return "attn_qkv"
+            if leaf in ("gate_proj", "up_proj"):
+                return "mlp_gate_up"
+            return mod_name
+
         hess_by_key: Dict[str, torch.Tensor] = {}
         count_by_key: Dict[str, int] = {}
-        name_to_key: Dict[str, str] = {}
-        ptr_to_key: Dict[int, str] = {}
+        name_to_key: Dict[str, str] = {sub_name: _hessian_group_key(sub_name) for sub_name, _, _ in linears}
+        key_uses_left: Dict[str, int] = {}
+        for k_grp in name_to_key.values():
+            key_uses_left[k_grp] = key_uses_left.get(k_grp, 0) + 1
+        seen_this_pass: set[str] = set()
         handles = []
 
         def _make_hook(mod_name: str):
+            key = name_to_key[mod_name]
+
             def _hook(_mod: nn.Module, inp: Tuple[Any, ...], _out: Any) -> None:
+                if key in seen_this_pass:
+                    return
                 x = inp[0]
                 if not torch.is_tensor(x):
                     return
-                ptr = int(x.data_ptr())
-                key = ptr_to_key.get(ptr)
-                if key is None:
-                    key = mod_name
-                    ptr_to_key[ptr] = key
-                name_to_key[mod_name] = key
+                seen_this_pass.add(key)
                 xf = x.detach().reshape(-1, x.shape[-1]).float()
                 n_tok = int(xf.shape[0])
                 gram = xf.transpose(0, 1) @ xf
@@ -432,7 +442,7 @@ def calibrate_and_pack_model_e8p_gptq(
 
         with torch.no_grad():
             for h_in, kw in zip(captured_inputs, captured_kwargs):
-                ptr_to_key.clear()
+                seen_this_pass.clear()
                 _ = layer(h_in.to(work_dev), **_move_kwargs(kw, work_dev))
 
         for h in handles:
@@ -471,6 +481,13 @@ def calibrate_and_pack_model_e8p_gptq(
             _set_submodule(layer, sub_name, packed_mod)
             n_layers_quant += 1
 
+            if h_key is not None and h_key in key_uses_left:
+                key_uses_left[h_key] -= 1
+                if key_uses_left[h_key] <= 0 and h_key in hess_by_key:
+                    del hess_by_key[h_key]
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
         sum_err_rtn += layer_rtn
         sum_err_gptq += layer_gptq
 
@@ -483,7 +500,7 @@ def calibrate_and_pack_model_e8p_gptq(
                 next_inputs.append(h_out.detach().cpu())
         captured_inputs = next_inputs
 
-        del hess_by_key, count_by_key, ptr_to_key, name_to_key
+        del hess_by_key, count_by_key, seen_this_pass, name_to_key, key_uses_left
         if target_device is None:
             layers[l_idx] = layer
         else:
