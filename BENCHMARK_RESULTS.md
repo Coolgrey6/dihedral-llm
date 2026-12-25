@@ -242,3 +242,27 @@ Cross-architecture generalization test on Meta's `Llama-3.1-8B-Instruct` (`qkv_b
 | 2 | 8.626 (+1.689) | 8.057 (+1.120) | **7.722 (+0.785)** | **−29.9%** *(−53.5% vs `scalar`)* |
 
 *Cross-architecture note:* Qwen2.5 (`qkv_bias=True`) exhibits extreme fixed per-channel Key outliers; Meta `Llama-3.1-8B-Instruct` (`qkv_bias=False`) does not. Even without Qwen's outlier signature, E₈ slashes excess weight PPL by **−47.9%** at 3-bit and **−43.5%** at 4-bit, and cuts sub-4-bit KV-cache excess PPL by **−29.9%** at 2-bit (`7.722` vs `6.937` FP16) and **−26.4%** at 3-bit. At 4-bit KV-cache on Llama-3.1-8B, `rot_scalar` and E₈ tie at the lossless floor (`6.984` vs `6.985`).
+
+### 6.8 Block-8 Hessian-Calibrated `GPTQ + E8P` (`meta-llama/Llama-3.1-8B-Instruct`, 3-Bit)
+
+Using exact Block-8 Cholesky error feedback in the RHT-rotated domain (`src/dihedral_llm/quant/e8p_gptq.py`, `scripts/bench_e8p_gptq.py`), we calibrated `Llama-3.1-8B-Instruct` strictly on `64 × 512` `wikitext-2-raw-v1` **train** chunks (`damp=0.01`, `refine_scale=True`, `G=64`) and evaluated on the held-out `32 × 512` **test** chunks. All `224` packed linear layers (`6,979,321,856` params, `13,312.0 MB → 2,704.0 MB` = **`4.923×`**, `3.25` eff. bpp, `1,619.6s` on 1× T4) execute on the **exact same 2 KiB L1-resident Triton CUDA kernel** with zero extra runtime overhead.
+
+- **Hessian quantization error reduction:** **`−69.11%`** overall across all 224 layers (layer 1: `−83.4%`, layer 2: **`−88.8%`**, layer 32: `−77.7%`).
+
+| Method (`Llama-3.1-8B-Instruct`, `G=64`) | Bits | WikiText-2 Test PPL (↓) | Excess PPL vs FP16 | Cut vs 3b `rot_scalar` | 1× T4 VRAM |
+|---|---:|---:|---:|---:|---:|
+| `fp16` baseline (`2× T4`) | 16 | **9.072** | — | — | `15,324.8 MB` *(2× T4)* |
+| `scalar` (RTN) | 3 | 39,723.077 | collapsed | — | — |
+| `rot_scalar` (RHT, RTN) | 3 | 13.568 | +4.496 | ref | — |
+| `e8` (RHT + $O(8)$, RTN) | 3 | 11.416 | +2.344 | −47.9% | `4,782.7 MB` |
+| `rot_scalar` (RHT, RTN, for scale) | 4 | 9.782 | +0.710 | — | — |
+| **`Block-8 GPTQ + E8P` (64 calib)** | **3** | **9.890** | **+0.818** | **−81.8%** *(−65.1% vs E₈ RTN)* | **`4,763.2 MB`** |
+
+#### Diagnostic Chat Prompts (1× Tesla T4, NVML Power)
+
+| Prompt | Tokens | tok/s | Power (W) | J/token | Status |
+|---|---:|---:|---:|---:|---|
+| `sphere_packing` | 160 | 9.1 | 66.9 W | **7.314** | Fluent — **RTN refusal eliminated** |
+| `general_history` | 160 | 9.1 | 66.7 W | **7.340** | Fluent — **RTN refusal eliminated** (cites Korkine & Zolotarev 1877) |
+| `math_word_problem` | 149 | 9.1 | 66.8 W | **7.350** | Fluent step-by-step arithmetic |
+| `sqrt_pi` | 122 | 9.0 | 66.6 W | **7.409** | *Honest limit:* still starts slightly wobbly on `√π` vs 4-bit E8P's exact 11 digits |

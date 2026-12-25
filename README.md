@@ -164,7 +164,7 @@ Branchless Conway–Sloane $O(8)$ E₈ nearest-lattice-point decoder with strict
 - **3B KIVI KV-cache (2-bit PPL):** `9.355` vs `11.445` (`rot_scalar`, **−55.0% excess PPL**) and `28.449` (`scalar`) · **3-bit PPL:** `7.862` vs `8.076` (`rot_scalar`, beats 4-bit `scalar` `7.913`)
 - **1.5B Weights (3-bit, `n=200`):** `16.151` PPL / `29.5%` GSM8K vs `18.707` / `27.0%` (`rot_scalar`) and `68.721` / `0.5%` (`scalar`)
 - **3B Weights (`n=200`):** **3-bit E₈ `18.754` PPL / `41.0%` GSM8K** (only coherent method; `rot_scalar` `113.659`) · **4-bit E₈ `11.298` PPL / `46.5%` GSM8K** (FP16 `47.0%`, `rot_scalar` `41.5%`, **−57.2% excess PPL**)
-- **`Llama-3.1-8B-Instruct` Weights (PPL):** **3-bit E₈ `11.416`** vs `13.568` (`rot_scalar`, **−47.9% excess PPL**; beats 4-bit `scalar` `26.177` by >2.2×) · **4-bit E₈ `9.473`** vs `9.782` (`rot_scalar`, **−43.5% excess PPL**)
+- **`Llama-3.1-8B-Instruct` Weights (PPL):** **3-bit Block-8 `GPTQ + E8P` `9.890`** (`−69.11%` Hessian error, **`−81.8%` excess PPL vs 3b `rot_scalar` `13.568`**, `−65.1%` vs 3b E₈ RTN `11.416`, `4,763.2 MB` 1× T4, fixes both 3b chat refusals!) · **3-bit E₈ RTN `11.416`** (`−47.9%`, beats 4b `scalar` `26.177` by >2.2×) · **4-bit E₈ RTN `9.473`** (`−43.5%`)
 - **`Llama-3.1-8B-Instruct` KIVI KV-cache (PPL):** **2-bit E₈ `7.722`** vs `8.057` (`rot_scalar`, **−29.9% excess PPL**, −53.5% vs `scalar` `8.626`) · **3-bit E₈ `7.082`** vs `7.134` (**−26.4%**) · 4-bit tie (`6.985` vs `6.984`)
 
 ```bash
@@ -191,6 +191,8 @@ stats = pack_model_linear_weights(model, bits=3, group_size=64, codec="e8p")
 # python scripts/bench_e8_kernel.py --model meta-llama/Llama-3.1-8B-Instruct --codec e8p --bits 3 4 --out e8p_kernel_llama31_8b.json
 # Capture multi-prompt side-by-side receipts (with SHA-256 hashes) for the web demo:
 # python scripts/capture_llama_demo.py --out llama_demo_data.json
+# Calibrate Block-8 Hessian GPTQ + E8P (cuts 3-bit Llama-3.1-8B PPL to 9.890, -69.1% H-err):
+# python scripts/bench_e8p_gptq.py --model meta-llama/Llama-3.1-8B-Instruct --bits 3 --nsamples 64
 ```
 
 ## Quickstart (Drop-In E₈ Adapter)
