@@ -10,6 +10,7 @@ from dihedral_llm.quant import (
     PackedE8Linear,
     decode_e8_root_8bit,
     decode_e8p_16bit,
+    encode_e8p_16bit,
     pack_e8p_weight,
     pack_model_linear_weights,
     quantize_scalar_rtn,
@@ -34,6 +35,20 @@ def test_all_65536_e8p_codewords_are_valid_e8():
     assert torch.allclose(2.0 * pts, two_q.float(), atol=1e-6)
     assert ((two_q.abs() % 2) == 1).all()
     assert ((two_q.sum(dim=-1) % 4) == 0).all()
+
+
+def test_encode_e8p_fastpath_exact_with_outliers():
+    g = torch.Generator().manual_seed(42)
+    x = torch.randn(512, 8, generator=g) * 1.4
+    # Inject extreme outliers (forces fallback path) and exact in-codebook points (fast path)
+    x[0] = 100.0
+    x[1] = torch.tensor([-50.0, 20.0, -3.0, 4.0, 1.0, -2.0, 8.0, -9.0])
+    x[2:10] = decode_e8p_16bit(torch.tensor([0, 7, 123, 511, 1024, 32768, 50000, 65535], dtype=torch.uint16))
+    codes, q = encode_e8p_16bit(x)
+    q_dec = decode_e8p_16bit(codes)
+    assert torch.allclose(q, q_dec, atol=1e-6)
+    # In-codebook points must round-trip identically
+    assert torch.allclose(q[2:10], x[2:10], atol=1e-6)
 
 
 def test_e8_root_lut_matches_240_roots_plus_origin():

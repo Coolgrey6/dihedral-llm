@@ -202,6 +202,7 @@ def bench_model_energy(
     gen_tokens: int = 128,
     runs: int = 3,
     device_map: str = "auto",
+    refine_scale: bool = False,
 ) -> List[Dict[str, object]]:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -250,16 +251,22 @@ def bench_model_energy(
                     model,
                     bits=bits,
                     group_size=group_size,
-                    refine_scale=True,
+                    refine_scale=refine_scale,
                     codec=codec,
                     target_device=torch.device("cuda:0"),
+                    verbose=True,
                 )
             else:
                 model = AutoModelForCausalLM.from_pretrained(
                     model_name, dtype=torch.float16
                 ).to(device).eval()
                 pack_stats = pack_model_linear_weights(
-                    model, bits=bits, group_size=group_size, refine_scale=True, codec=codec
+                    model,
+                    bits=bits,
+                    group_size=group_size,
+                    refine_scale=refine_scale,
+                    codec=codec,
+                    verbose=True,
                 )
 
         input_dev = next(model.parameters()).device
@@ -319,10 +326,11 @@ def bench_model_energy(
         wh_str = f"{wh_1k:.3f}" if wh_1k is not None else "n/a"
         print(
             f"| {mode} | {n_gpus} | {alloc_mb:.1f} | {peak_mb:.1f} | {tok_s:.1f} | "
-            f"{w_str} | {j_str} | {wh_str} |"
+            f"{w_str} | {j_str} | {wh_str} |",
+            flush=True,
         )
         if sample_text:
-            print(f"  sample[{mode}]: {sample_text}")
+            print(f"  sample[{mode}]: {sample_text}", flush=True)
         results.append(
             {
                 "format": mode,
@@ -356,6 +364,8 @@ def main() -> None:
     parser.add_argument("--bits", type=int, nargs="+", default=[2, 3, 4])
     parser.add_argument("--codec", type=str, choices=["e8p", "voronoi"], default="e8p")
     parser.add_argument("--device-map", type=str, choices=["auto", "single"], default="auto")
+    parser.add_argument("--refine-scale", action="store_true",
+                        help="Enable 3-point MSE scale refinement during packing (slower)")
     parser.add_argument("--group-size", type=int, default=64)
     parser.add_argument("--gen-tokens", type=int, default=128)
     parser.add_argument("--runs", type=int, default=3)
@@ -391,6 +401,7 @@ def main() -> None:
             gen_tokens=args.gen_tokens,
             runs=args.runs,
             device_map=args.device_map,
+            refine_scale=args.refine_scale,
         )
 
     if args.out:

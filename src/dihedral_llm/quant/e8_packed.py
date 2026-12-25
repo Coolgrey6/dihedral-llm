@@ -587,6 +587,7 @@ def pack_model_linear_weights(
     refine_scale: bool = True,
     codec: str = "e8p",
     target_device: Optional[torch.device] = None,
+    verbose: bool = False,
 ) -> Dict[str, float]:
     """Replace eligible nn.Linear layers in-place with real bit-packed PackedE8Linear.
 
@@ -594,6 +595,8 @@ def pack_model_linear_weights(
     encoded on `target_device`, its FP16 copy is dropped immediately, and remaining small
     modules (embeddings, norms, lm_head) are moved to `target_device` at the end.
     """
+    import time
+
     exclude_set = set(exclude)
     targets = []
     for idx, (name, mod) in enumerate(model.named_modules()):
@@ -604,10 +607,12 @@ def pack_model_linear_weights(
             continue
         targets.append((idx, name, mod))
 
+    n_total = len(targets)
     n_params = 0
     fp16_bytes = 0
     packed_bytes = 0
-    for idx, name, mod in targets:
+    t0 = time.perf_counter()
+    for step, (idx, name, mod) in enumerate(targets, 1):
         n_el = mod.weight.numel()
         n_params += n_el
         fp16_bytes += n_el * 2 + (mod.bias.numel() * 2 if mod.bias is not None else 0)
@@ -622,6 +627,12 @@ def pack_model_linear_weights(
         )
         packed_bytes += packed_mod.memory_bytes(include_bias=True)
         _set_submodule(model, name, packed_mod)
+        if verbose and (step % 32 == 0 or step == n_total):
+            print(
+                f"  Packing {codec}_{bits}b: {step}/{n_total} layers "
+                f"({time.perf_counter() - t0:.1f}s)...",
+                flush=True,
+            )
 
     if target_device is not None:
         model.to(target_device)
