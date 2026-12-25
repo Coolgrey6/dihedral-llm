@@ -208,4 +208,4 @@ model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-1.5B-Instruct")
 adapters = attach_adapters(model, kind="e8", rank=16, freeze_base=True)
 ```
 
-Live 3-column comparison arena: [dihedralcore.com/llm](https://www.dihedralcore.com/llm/) · Benchmarks: [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md) · Paper: [`paper/dihedral_e8_paper.md`](paper/dihedral_e8_paper.md).
+Live arenas: [dihedralcore.com/llm](https://www.dihedralcore.com/llm/) · [Llama-3.1-8B ZeroGPU E8P Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-llama-arena) · [Qwen2.5-1.5B Adapter Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-arena) · Benchmarks: [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md) · Paper: [`paper/dihedral_e8_paper.md`](paper/dihedral_e8_paper.md).
