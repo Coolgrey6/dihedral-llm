@@ -212,3 +212,33 @@ Total GPU power is sampled directly via NVML (`GPUPowerSampler`) summing Watts a
 | `e8_4b` | 1 | **1,164.1** *(2.54× less)* | 1,191.7 | 12.5 | **48.4** *(−25.8%)* | 3.861 | 1.073 |
 
 *Honest engineering note:* On small `1.5B` models that already fit on 1× T4 in FP16, Python dispatch and per-layer Triton kernel launch overhead cap single-stream decode throughput (`12.6 vs 26.5 tok/s`), making end-to-end `J/token` higher despite ~26–33% lower live GPU wattage. Once a model crosses single-GPU VRAM capacity (`Llama-3.1-8B`: 15.3 GB FP16 on 2× T4 → 4.78 GB 3-bit E8P on 1× T4), GPU consolidation delivers an immediate **−12.8% real measured `J/token`** (and **−8.1%** at 4-bit) even before CUDA-graph capture or C++ fusion.
+
+### 6.7 `meta-llama/Llama-3.1-8B-Instruct` Zero-Shot WikiText-2 PPL (Weights & KIVI KV-Cache)
+
+Cross-architecture generalization test on Meta's `Llama-3.1-8B-Instruct` (`qkv_bias=False`, 2× NVIDIA Tesla T4 `device_map=auto`, 32 chunks × 512 tokens, zero calibration data, zero training).
+
+#### Linear Weights (`G=64`, `refine_scale=True`)
+
+| Bits | Method | WikiText-2 PPL (↓) | Excess PPL vs FP16 | Excess PPL Cut vs `rot_scalar` |
+|---:|---|---:|---:|---:|
+| 16 | `fp16` | **9.072** | — | reference |
+| 4 | `scalar` (refined) | 26.177 | +17.105 | — |
+| 4 | `rot_scalar` (RHT + refined) | 9.782 | +0.710 | ref |
+| 4 | **E₈ (RHT + refined)** | **9.473** | **+0.401** | **−43.5%** *(−97.7% vs `scalar`)* |
+| 3 | `scalar` (refined) | 39,723.077 | collapsed | — |
+| 3 | `rot_scalar` (RHT + refined) | 13.568 | +4.496 | ref |
+| 3 | **E₈ (RHT + refined)** | **11.416** | **+2.344** | **−47.9%** *(beats 4-bit `scalar` `26.177` by >2.2×)* |
+| 2 | `scalar` (refined) | 197,281.685 | collapsed | — |
+| 2 | `rot_scalar` (RHT + refined) | 522.603 | collapsed | ref |
+| 2 | **E₈ (RHT + refined)** | **179.325** | collapsed (>100) | **2.9× lower PPL** *(needs calibration at 2-bit)* |
+
+#### KIVI-Layout KV-Cache (`K` per-channel `G=32`, `V` per-token `G=128`, `sink=4`, `center=True`, `outlier_safe=True`)
+
+| Bits | `scalar` (KIVI) | `rot_scalar` (KIVI + RHT) | **E₈ (KIVI + RHT + $O(8)$)** | Excess PPL Reduction vs `rot_scalar` |
+|---:|---:|---:|---:|---:|
+| 16 (`fp16`) | — | — | **6.937** | reference |
+| 4 | 7.047 (+0.110) | **6.984 (+0.047)** | 6.985 (+0.048) | **Tie at lossless floor** *(+0.048 vs +0.047)* |
+| 3 | 7.214 (+0.277) | 7.134 (+0.197) | **7.082 (+0.145)** | **−26.4%** *(−47.7% vs `scalar`)* |
+| 2 | 8.626 (+1.689) | 8.057 (+1.120) | **7.722 (+0.785)** | **−29.9%** *(−53.5% vs `scalar`)* |
+
+*Cross-architecture note:* Qwen2.5 (`qkv_bias=True`) exhibits extreme fixed per-channel Key outliers; Meta `Llama-3.1-8B-Instruct` (`qkv_bias=False`) does not. Even without Qwen's outlier signature, E₈ slashes excess weight PPL by **−47.9%** at 3-bit and **−43.5%** at 4-bit, and cuts sub-4-bit KV-cache excess PPL by **−29.9%** at 2-bit (`7.722` vs `6.937` FP16) and **−26.4%** at 3-bit. At 4-bit KV-cache on Llama-3.1-8B, `rot_scalar` and E₈ tie at the lossless floor (`6.984` vs `6.985`).

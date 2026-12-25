@@ -107,6 +107,18 @@ Exact branchless Conway–Sloane $O(8)$ nearest-point decoding on $E_8 = D_8 \cu
 - 3-bit: `scalar` `8.685` · `rot_scalar` `8.076` · **E₈ `7.862` (−49.4% excess PPL, beats 4-bit `scalar`)**
 - 2-bit: `scalar` `28.449` · `rot_scalar` `11.445` · **E₈ `9.355` (−55.0% excess PPL vs `rot_scalar`)**
 
+**Meta `Llama-3.1-8B-Instruct` Linear Weights (`G=64`, `refine_scale=True`, 32 chunks × 512 tokens, zero calibration):**
+- FP16: `9.072`
+- 4-bit: `scalar` `26.177` · `rot_scalar` `9.782` · **E₈ `9.473` (−43.5% excess PPL vs `rot_scalar`, −97.7% vs `scalar`)**
+- 3-bit: `scalar` `39,723.077` · `rot_scalar` `13.568` · **E₈ `11.416` (−47.9% excess PPL vs `rot_scalar`; beats 4-bit `scalar` `26.177` by >2.2×)**
+- 2-bit: `scalar` `197,281.685` · `rot_scalar` `522.603` · **E₈ `179.325` (2.9× lower PPL vs `rot_scalar`; all uncalibrated 2-bit RTN still >100)**
+
+**Meta `Llama-3.1-8B-Instruct` KIVI-Layout KV-Cache (`K` per-channel `G=32`, `V` per-token `G=128`, `sink=4`):**
+- FP16: `6.937`
+- 4-bit: `scalar` `7.047` · **`rot_scalar` `6.984`** · E₈ `6.985` (honest tie at lossless floor)
+- 3-bit: `scalar` `7.214` · `rot_scalar` `7.134` · **E₈ `7.082` (−26.4% excess PPL vs `rot_scalar`, −47.7% vs `scalar`)**
+- 2-bit: `scalar` `8.626` · `rot_scalar` `8.057` · **E₈ `7.722` (−29.9% excess PPL vs `rot_scalar`, −53.5% vs `scalar`)**
+
 ### 3.6 Real Hardware-Measured Packed `E8P` Triton Kernel (`Llama-3.1-8B` & `Qwen2.5-1.5B`)
 
 To move beyond simulated quantization, we implemented a 2 KiB L1-resident `E8P` + Residual-E₈ codec (`e8p_codec.py`) and fused Triton CUDA decode-GEMV kernel (`e8p_triton.py`) with non-unrolled loop bounds to avoid register spills. On `11008×4096` single-layer `M=1` decode (`Qwen2.5-1.5B` run, commit `6e132e1`), `e8p` ran **6.3× faster** than our earlier online Conway–Sloane Voronoi Triton kernel (`2.184 ms → 0.347 ms`, **`1.00×` cuBLAS FP16** at `7.11×` smaller weight size); `e8_3b` reached `0.371 ms` (`0.94×` FP16) and `e8_4b` reached `0.418 ms` (`0.83×` FP16).
@@ -127,13 +139,13 @@ On `Qwen/Qwen2.5-1.5B-Instruct` (1× Tesla T4, 128 tokens × 3 runs, commit `6e1
 1. **General English (TinyStories, from scratch):** at matched parameter count the E₈/ladder modules tie the vanilla transformer, at ~3× the compute.
 2. **General math (GSM8K, pretrained Qwen2.5-1.5B adapters):** E₈ and control adapters tie at this sample size. Both add about 18–19 points over the untouched model.
 3. **Lattice-structured data (E₈ root-graph walks, from scratch):** the full stack gives a large, reproducible sample-efficiency win (−33.2% excess KL) at identical parameter count.
-4. **Zero-shot LLM quantization (Pass 3, Qwen2.5-1.5B & 3B):** putting exact $O(8)$ Conway–Sloane E₈ lattice decoding where 8D sphere packing is provably optimal yields clean, calibration-free wins over strong Hadamard-rotated controls on both linear weights and KIVI KV-caches.
+4. **Zero-shot LLM quantization (Pass 3, `Qwen2.5-1.5B` / `3B` & `Llama-3.1-8B`):** putting exact $O(8)$ Conway–Sloane E₈ lattice decoding where 8D sphere packing is provably optimal generalizes across both Alibaba Qwen2.5 (`qkv_bias=True`) and Meta `Llama-3.1-8B` (`qkv_bias=False`), yielding clean calibration-free wins over strong Hadamard-rotated controls on linear weights and sub-4-bit KIVI KV-caches.
 5. **Hardware-measured packed `E8P` Triton kernel (`Llama-3.1-8B` & `Qwen2.5-1.5B`):** L1-resident bit-packed `E8P` weights shrink `Llama-3.1-8B-Instruct` from `15,324.8 MB` (2× T4) to `4,782.7 MB` (1× T4, 3-bit) and `5,589.2 MB` (1× T4, 4-bit), delivering real NVML-measured energy reductions of **−12.8% `J/token`** (`7.303 vs 8.374`) and **−8.1% `J/token`** (`7.693 vs 8.374`) even before CUDA-graph capture or C++ fusion. On small 1.5B models that already fit on one T4, Python/per-layer launch overhead limits single-stream `tok/s` despite ~26–33% lower Watts.
 
-**Next engineering steps:** complete `Llama-3.1-8B` WikiText-2 PPL/accuracy verification (and 3B KV GSM8K), eliminate small-model Python launch overhead with CUDA graphs or a C++ dispatch path, fuse packed E₈ KV-cache kernels into `vLLM`/FlashAttention, and test Hessian-calibrated 2-bit weights (GPTQ/AWQ + E₈).
+**Next engineering steps:** run `Llama-3.1-8B` GSM8K accuracy (and 3B KV GSM8K), capture full multi-prompt `Llama-3.1-8B` side-by-side receipts (`scripts/capture_llama_demo.py`), eliminate small-model Python launch overhead with CUDA graphs or a C++ dispatch path, fuse packed E₈ KV-cache kernels into `vLLM`/FlashAttention, and test Hessian-calibrated 2-bit weights (GPTQ/AWQ + E₈).
 
 ---
 
 ## 5. Reproducibility
 
-Configs: `configs/tiny_*.yaml`. Scripts: `scripts/bench_geometry.py`, `scripts/bench_planted.py`, `scripts/train_pass2_adapter.py`, `scripts/bench_e8_quant.py`, `scripts/bench_e8_kernel.py`. Quantization & kernel modules: `src/dihedral_llm/quant/e8_quant.py`, `src/dihedral_llm/quant/e8_packed.py`, `src/dihedral_llm/quant/e8_triton.py`, `src/dihedral_llm/quant/e8p_codec.py`, `src/dihedral_llm/quant/e8p_triton.py`. Tests: `tests/test_e8_quant.py`, `tests/test_e8_packed.py`, `tests/test_e8p_kernel.py`. Kaggle suite: `notebooks/kaggle_e8_quant_bench.ipynb`. Results: `BENCHMARK_RESULTS.md`. Pass 2 adapter weights and summary: `artifacts/pass2_qwen15b_gsm8k/`.
+Configs: `configs/tiny_*.yaml`. Scripts: `scripts/bench_geometry.py`, `scripts/bench_planted.py`, `scripts/train_pass2_adapter.py`, `scripts/bench_e8_quant.py`, `scripts/bench_e8_kernel.py`, `scripts/capture_llama_demo.py`. Quantization & kernel modules: `src/dihedral_llm/quant/e8_quant.py`, `src/dihedral_llm/quant/e8_packed.py`, `src/dihedral_llm/quant/e8_triton.py`, `src/dihedral_llm/quant/e8p_codec.py`, `src/dihedral_llm/quant/e8p_triton.py`. Tests: `tests/test_e8_quant.py`, `tests/test_e8_packed.py`, `tests/test_e8p_kernel.py`. Kaggle suite: `notebooks/kaggle_e8_quant_bench.ipynb`. Results: `BENCHMARK_RESULTS.md`. Pass 2 adapter weights and summary: `artifacts/pass2_qwen15b_gsm8k/`.
