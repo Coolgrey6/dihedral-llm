@@ -171,15 +171,22 @@ python scripts/bench_e8_quant.py --mode weights --model Qwen/Qwen2.5-1.5B-Instru
 python scripts/bench_e8_quant.py --mode kv --model Qwen/Qwen2.5-1.5B-Instruct --bits 2 3 4 --kv-layout per_channel --k-group-size 32 --sink-tokens 4 --gsm8k-n 200
 ```
 
-### Real Bit-Packed E₈ Voronoi Codec & Fused Triton Kernel
+### Real Bit-Packed E₈ / `E8P` Codec & Fused Triton CUDA Kernel
 
-Zero-LUT `E₈ / 2^b E₈` Voronoi bit-packing (`uint16` / `3×uint8` / `int32` per 8D block) with exact RHT activation folding (`PackedE8Linear`) and fused Triton CUDA decode-GEMV kernels (`e8_triton.py`), freeing FP16 weights from VRAM:
+Zero-LUT `E₈ / 2^b E₈` Voronoi bit-packing (`e8_packed.py`, `e8_triton.py`) and **2 KiB L1-resident `E8P` + Residual-E₈** (`e8p_codec.py`, `e8p_triton.py`) with exact RHT activation folding (`PackedE8Linear`), freeing FP16 weights from VRAM.
+
+**Measured on NVIDIA Tesla T4 (`meta-llama/Llama-3.1-8B-Instruct`, `codec=e8p`, `G=64`, NVML total GPU power, commit `540c781`):**
+- **`fp16`:** **2 GPUs** · `15,324.8 MB` alloc · `14.6 tok/s` · `122.6 W` · `8.374 J/token` (`2.326 Wh/1K tok`)
+- **`e8_3b`:** **1 GPU (2× fewer GPUs)** · **`4,782.7 MB` (`3.20×` less)** · `9.2 tok/s` · **`66.9 W` (−45.4%)** · **`7.303 J/token` (−12.8% real GPU energy)** (`2.029 Wh/1K tok`)
+- **`e8_4b`:** **1 GPU (2× fewer GPUs)** · **`5,589.2 MB` (`2.74×` less)** · `8.7 tok/s` · **`66.7 W` (−45.6%)** · **`7.693 J/token` (−8.1% real GPU energy)** (`2.137 Wh/1K tok`)
+- Single-layer `14336×4096` MLP: `e8_3b` `0.493 ms` (**`0.91×` cuBLAS FP16** at `4.92×` smaller); `11008×4096` (`Qwen2.5-1.5B` run): `e8_2b` `0.347 ms` (**`1.00×` FP16** at `7.11×` smaller, 6.3× faster than Voronoi v2).
+- *Honest note:* On small `Qwen2.5-1.5B` (which already fits on 1× T4 in FP16), Python/per-layer launch overhead caps `tok/s` (`12.6 vs 26.5`), raising `J/token` (`3.467–3.861 vs 2.464`) despite ~26–33% lower live Watts (`43.8–48.4 vs 65.2 W`). The energy win flips strongly positive once models cross single-GPU VRAM capacity.
 
 ```python
 from dihedral_llm.quant import pack_model_linear_weights
-stats = pack_model_linear_weights(model, bits=3, group_size=64, refine_scale=True)
-# Benchmark real VRAM, tok/s & GPU power (pynvml / nvidia-smi Joules per token) on CUDA:
-# python scripts/bench_e8_kernel.py --model Qwen/Qwen2.5-1.5B-Instruct --bits 3 4 --out e8_kernel_energy.json
+stats = pack_model_linear_weights(model, bits=3, group_size=64, codec="e8p")
+# Benchmark real VRAM, GPU count, tok/s & NVML Joules/token on CUDA:
+# python scripts/bench_e8_kernel.py --model meta-llama/Llama-3.1-8B-Instruct --codec e8p --bits 3 4 --out e8p_kernel_llama31_8b.json
 ```
 
 ## Quickstart (Drop-In E₈ Adapter)

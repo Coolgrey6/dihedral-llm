@@ -173,3 +173,42 @@ Shared 6-point per-group MSE scale refinement, zero calibration data, zero train
 | 2 | 28.449 (+20.807) | 11.445 (+3.803) | **9.355 (+1.713)** | **−55.0%** (−91.8% vs `scalar`) |
 
 *Scaling note:* Across **every single bit width (2, 3, and 4 bits)**, E₈'s KV-cache advantage over `rot_scalar` widens from `1.5B` to `3B`: 2-bit `−48.2% → −55.0%`, 3-bit `−46.8% → −49.4%`, 4-bit `−31.1% → −35.4%`.
+
+### 6.6 Real Hardware-Measured Packed `E8P` Triton Kernel (NVIDIA Tesla T4: VRAM, Throughput & NVML GPU Energy)
+
+To turn simulated bit budgets into real GPU memory and power savings, we built a **2 KiB L1-resident `E8P` + Residual-E₈ codec** (`src/dihedral_llm/quant/e8p_codec.py`) with a fused Triton CUDA decode-GEMV kernel (`src/dihedral_llm/quant/e8p_triton.py`) and non-unrolled loop structure to eliminate register spills. Replacing our earlier online Conway–Sloane Voronoi kernel (`e8_triton.py`, ALU-bound at `2.184 ms` on `11008×4096`) with L1-resident `E8P` lookup accelerated single-layer decode by **6.3×** (`2.184 ms → 0.347 ms`, matching cuBLAS FP16).
+
+#### `meta-llama/Llama-3.1-8B-Instruct` End-to-End (Kaggle 2× Tesla T4, `codec=e8p`, `G=64`, commit `540c781`, 128 tokens × 2 runs)
+
+Total GPU power is sampled directly via NVML (`GPUPowerSampler`) summing Watts across all active GPUs during generation.
+
+| Format | GPUs | VRAM Alloc (MB) | Peak VRAM (MB) | tok/s | Total Power (W) | J/token | Wh/1K tok | Δ Energy vs FP16 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fp16` | **2** *(OOMs on 1× 15GB T4)* | 15,324.8 | 15,368.1 | 14.6 | 122.6 | 8.374 | 2.326 | ref |
+| **`e8_3b`** (`E8P + E8_240`) | **1** *(2× fewer GPUs)* | **4,782.7** *(3.20× less)* | **4,902.1** | 9.2 | **66.9** *(−45.4%)* | **7.303** | **2.029** | **−12.8%** |
+| **`e8_4b`** (`E8P + E8P`) | **1** *(2× fewer GPUs)* | **5,589.2** *(2.74× less)* | **5,705.2** | 8.7 | **66.7** *(−45.6%)* | **7.693** | **2.137** | **−8.1%** |
+
+- **Packing time:** 224 linear layers packed in `164.7s` (`e8_3b`) and `284.6s` (`e8_4b`).
+- **Coherent generation samples:**
+  - `e8_3b`: *"Optimal sphere packing in 8 dimensions is a mathematical concept that refers to the most efficient way to pack spheres in a space with 8 d..."*
+  - `e8_4b`: *"In 8 dimensions, the optimal sphere packing problem is solved by the E8 lattice. The E8 lattice is a lattice in 8-dimensional space t..."*
+
+#### Single-Layer Decode Latency (`M=1`, CUDA Triton `e8p` vs cuBLAS `fp16`)
+
+- **`meta-llama/Llama-3.1-8B-Instruct` run (commit `540c781`):**
+  - `256×1536`: `fp16` `0.75 MB` (`1.00×`), `0.028 ms`, `28.0 GB/s` | `e8_3b` `0.15 MB` (`4.92×`), `0.314 ms` (`0.09×`) | `e8_4b` `0.20 MB` (`3.76×`), `0.236 ms` (`0.12×`)
+  - `4096×4096`: `fp16` `32.00 MB` (`1.00×`), `0.141 ms`, `238.6 GB/s` | `e8_3b` `6.50 MB` (`4.92×`), `0.260 ms` (`0.54×`) | `e8_4b` `8.50 MB` (`3.76×`), `0.269 ms` (`0.52×`)
+  - `11008×4096`: `fp16` `86.00 MB` (`1.00×`), `0.347 ms`, `259.9 GB/s` | `e8_3b` `17.47 MB` (`4.92×`), `0.468 ms` (`0.74×`) | `e8_4b` `22.84 MB` (`3.76×`), `0.536 ms` (`0.65×`)
+  - `14336×4096` (Llama-3.1-8B MLP): `fp16` `112.00 MB` (`1.00×`), `0.451 ms`, `260.6 GB/s` | **`e8_3b` `22.75 MB` (`4.92×`), `0.493 ms` (`0.91×` FP16)** | `e8_4b` `29.75 MB` (`3.76×`), `0.564 ms` (`0.80×` FP16)
+- **`Qwen/Qwen2.5-1.5B-Instruct` run (`11008×4096`, commit `6e132e1`):** `e8_2b` **`0.347 ms` (`1.00×` cuBLAS FP16 at `7.11×` smaller, 6.3× faster than Voronoi v2 `2.184 ms`)** | `e8_3b` `0.371 ms` (`0.94×` FP16 at `4.92×` smaller) | `e8_4b` `0.418 ms` (`0.83×` FP16 at `3.76×` smaller).
+
+#### `Qwen/Qwen2.5-1.5B-Instruct` End-to-End (Kaggle 1× Tesla T4, `codec=e8p`, `G=64`, commit `6e132e1`, 128 tokens × 3 runs)
+
+| Format | GPUs | VRAM Alloc (MB) | Peak VRAM (MB) | tok/s | Total Power (W) | J/token | Wh/1K tok |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `fp16` | 1 | 2,953.5 | 2,963.5 | 26.5 | 65.2 | 2.464 | 0.684 |
+| `e8_2b` | 1 | **813.8** *(3.63× less)* | 844.4 | 12.6 | **43.8** *(−32.8%)* | 3.467 | 0.963 |
+| `e8_3b` | 1 | **982.8** *(3.01× less)* | 1,010.3 | 12.6 | **47.3** *(−27.5%)* | 3.766 | 1.046 |
+| `e8_4b` | 1 | **1,164.1** *(2.54× less)* | 1,191.7 | 12.5 | **48.4** *(−25.8%)* | 3.861 | 1.073 |
+
+*Honest engineering note:* On small `1.5B` models that already fit on 1× T4 in FP16, Python dispatch and per-layer Triton kernel launch overhead cap single-stream decode throughput (`12.6 vs 26.5 tok/s`), making end-to-end `J/token` higher despite ~26–33% lower live GPU wattage. Once a model crosses single-GPU VRAM capacity (`Llama-3.1-8B`: 15.3 GB FP16 on 2× T4 → 4.78 GB 3-bit E8P on 1× T4), GPU consolidation delivers an immediate **−12.8% real measured `J/token`** (and **−8.1%** at 4-bit) even before CUDA-graph capture or C++ fusion.

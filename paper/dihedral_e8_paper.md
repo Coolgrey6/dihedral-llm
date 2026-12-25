@@ -107,6 +107,19 @@ Exact branchless Conway–Sloane $O(8)$ nearest-point decoding on $E_8 = D_8 \cu
 - 3-bit: `scalar` `8.685` · `rot_scalar` `8.076` · **E₈ `7.862` (−49.4% excess PPL, beats 4-bit `scalar`)**
 - 2-bit: `scalar` `28.449` · `rot_scalar` `11.445` · **E₈ `9.355` (−55.0% excess PPL vs `rot_scalar`)**
 
+### 3.6 Real Hardware-Measured Packed `E8P` Triton Kernel (`Llama-3.1-8B` & `Qwen2.5-1.5B`)
+
+To move beyond simulated quantization, we implemented a 2 KiB L1-resident `E8P` + Residual-E₈ codec (`e8p_codec.py`) and fused Triton CUDA decode-GEMV kernel (`e8p_triton.py`) with non-unrolled loop bounds to avoid register spills. On `11008×4096` single-layer `M=1` decode (`Qwen2.5-1.5B` run, commit `6e132e1`), `e8p` ran **6.3× faster** than our earlier online Conway–Sloane Voronoi Triton kernel (`2.184 ms → 0.347 ms`, **`1.00×` cuBLAS FP16** at `7.11×` smaller weight size); `e8_3b` reached `0.371 ms` (`0.94×` FP16) and `e8_4b` reached `0.418 ms` (`0.83×` FP16).
+
+On `meta-llama/Llama-3.1-8B-Instruct` (Kaggle 2× NVIDIA Tesla T4, `codec=e8p`, `G=64`, commit `540c781`, 128 tokens × 2 runs, NVML total GPU power across active GPUs):
+- **`fp16`:** **2 GPUs** (OOMs on 1× 15GB T4) · `15,324.8 MB` alloc (`15,368.1 MB` peak) · `14.6 tok/s` · `122.6 W` · `8.374 J/token` (`2.326 Wh/1K tok`)
+- **`e8_3b` (`E8P + E8_240`):** **1 GPU (2× fewer GPUs)** · **`4,782.7 MB` alloc (`3.20×` less)** (`4,902.1 MB` peak) · `9.2 tok/s` · **`66.9 W` (−45.4%)** · **`7.303 J/token` (−12.8% real GPU energy)** (`2.029 Wh/1K tok`; 224 layers packed in `164.7s`)
+- **`e8_4b` (`E8P + E8P`):** **1 GPU (2× fewer GPUs)** · **`5,589.2 MB` alloc (`2.74×` less)** (`5,705.2 MB` peak) · `8.7 tok/s` · **`66.7 W` (−45.6%)** · **`7.693 J/token` (−8.1% real GPU energy)** (`2.137 Wh/1K tok`; 224 layers packed in `284.6s`)
+- Single-layer `14336×4096` MLP (`M=1`): `fp16` `0.451 ms` (`112.00 MB`, `260.6 GB/s`) · `e8_3b` **`0.493 ms` (`0.91×` FP16 at `22.75 MB`, `4.92×` smaller)** · `e8_4b` `0.564 ms` (`0.80×` FP16 at `29.75 MB`, `3.76×` smaller).
+- Coherent outputs: `e8_3b` (*"Optimal sphere packing in 8 dimensions is a mathematical concept that refers to the most efficient way to pack spheres in a space with 8 d..."*); `e8_4b` (*"In 8 dimensions, the optimal sphere packing problem is solved by the E8 lattice. The E8 lattice is a lattice in 8-dimensional space t..."*).
+
+On `Qwen/Qwen2.5-1.5B-Instruct` (1× Tesla T4, 128 tokens × 3 runs, commit `6e132e1`): `fp16` `2,953.5 MB` / `26.5 tok/s` / `65.2 W` / `2.464 J/tok`; `e8_2b` **`813.8 MB` (`3.63×` less)** / `12.6 tok/s` / **`43.8 W` (−32.8%)** / `3.467 J/tok`; `e8_3b` **`982.8 MB` (`3.01×` less)** / `12.6 tok/s` / **`47.3 W` (−27.5%)** / `3.766 J/tok`; `e8_4b` **`1,164.1 MB` (`2.54×` less)** / `12.5 tok/s` / **`48.4 W` (−25.8%)** / `3.861 J/tok`. **Honest note:** on small `1.5B` models that already fit on 1× T4 in FP16, Python dispatch and per-layer Triton kernel launch overhead cap single-stream `tok/s` (`12.6 vs 26.5`), raising `J/token` despite ~26–33% lower live GPU wattage; energy flips strongly positive once models cross single-GPU VRAM capacity (`Llama-3.1-8B`: 2→1 GPU, **−12.8% J/token** at 3-bit, **−8.1%** at 4-bit).
+
 ---
 
 ## 4. Discussion
@@ -115,11 +128,12 @@ Exact branchless Conway–Sloane $O(8)$ nearest-point decoding on $E_8 = D_8 \cu
 2. **General math (GSM8K, pretrained Qwen2.5-1.5B adapters):** E₈ and control adapters tie at this sample size. Both add about 18–19 points over the untouched model.
 3. **Lattice-structured data (E₈ root-graph walks, from scratch):** the full stack gives a large, reproducible sample-efficiency win (−33.2% excess KL) at identical parameter count.
 4. **Zero-shot LLM quantization (Pass 3, Qwen2.5-1.5B & 3B):** putting exact $O(8)$ Conway–Sloane E₈ lattice decoding where 8D sphere packing is provably optimal yields clean, calibration-free wins over strong Hadamard-rotated controls on both linear weights and KIVI KV-caches.
+5. **Hardware-measured packed `E8P` Triton kernel (`Llama-3.1-8B` & `Qwen2.5-1.5B`):** L1-resident bit-packed `E8P` weights shrink `Llama-3.1-8B-Instruct` from `15,324.8 MB` (2× T4) to `4,782.7 MB` (1× T4, 3-bit) and `5,589.2 MB` (1× T4, 4-bit), delivering real NVML-measured energy reductions of **−12.8% `J/token`** (`7.303 vs 8.374`) and **−8.1% `J/token`** (`7.693 vs 8.374`) even before CUDA-graph capture or C++ fusion. On small 1.5B models that already fit on one T4, Python/per-layer launch overhead limits single-stream `tok/s` despite ~26–33% lower Watts.
 
-**Next engineering steps:** verify on 7B-class models (plus 3B KV GSM8K), and write fused Triton/CUDA pack/unpack kernels to turn simulated bit budgets into real VRAM and throughput speedups.
+**Next engineering steps:** complete `Llama-3.1-8B` WikiText-2 PPL/accuracy verification (and 3B KV GSM8K), eliminate small-model Python launch overhead with CUDA graphs or a C++ dispatch path, fuse packed E₈ KV-cache kernels into `vLLM`/FlashAttention, and test Hessian-calibrated 2-bit weights (GPTQ/AWQ + E₈).
 
 ---
 
 ## 5. Reproducibility
 
-Configs: `configs/tiny_*.yaml`. Scripts: `scripts/bench_geometry.py`, `scripts/bench_planted.py`, `scripts/train_pass2_adapter.py`, `scripts/bench_e8_quant.py`. Quantization module: `src/dihedral_llm/quant/e8_quant.py`. Kaggle suite: `notebooks/kaggle_e8_quant_bench.ipynb`. Results: `BENCHMARK_RESULTS.md`. Pass 2 adapter weights and summary: `artifacts/pass2_qwen15b_gsm8k/`.
+Configs: `configs/tiny_*.yaml`. Scripts: `scripts/bench_geometry.py`, `scripts/bench_planted.py`, `scripts/train_pass2_adapter.py`, `scripts/bench_e8_quant.py`, `scripts/bench_e8_kernel.py`. Quantization & kernel modules: `src/dihedral_llm/quant/e8_quant.py`, `src/dihedral_llm/quant/e8_packed.py`, `src/dihedral_llm/quant/e8_triton.py`, `src/dihedral_llm/quant/e8p_codec.py`, `src/dihedral_llm/quant/e8p_triton.py`. Tests: `tests/test_e8_quant.py`, `tests/test_e8_packed.py`, `tests/test_e8p_kernel.py`. Kaggle suite: `notebooks/kaggle_e8_quant_bench.ipynb`. Results: `BENCHMARK_RESULTS.md`. Pass 2 adapter weights and summary: `artifacts/pass2_qwen15b_gsm8k/`.
