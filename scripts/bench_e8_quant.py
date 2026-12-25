@@ -221,7 +221,7 @@ def _eval_wikitext_ppl(
             if kv_method is None:
                 out = model(input_ids=inp, use_cache=False)
                 logits = out.logits[:, :-1, :].float()
-                targets = inp[:, 1:]
+                targets = inp[:, 1:].to(logits.device)
                 nll = torch.nn.functional.cross_entropy(
                     logits.reshape(-1, logits.size(-1)),
                     targets.reshape(-1),
@@ -251,7 +251,7 @@ def _eval_wikitext_ppl(
                 pre = model(input_ids=inp[:, :p], past_key_values=cache, use_cache=True)
                 rest = model(input_ids=inp[:, p:], past_key_values=cache, use_cache=True)
                 logits = torch.cat([pre.logits[:, -1:, :], rest.logits[:, :-1, :]], dim=1).float()
-                targets = inp[:, p:]
+                targets = inp[:, p:].to(logits.device)
                 nll = torch.nn.functional.cross_entropy(
                     logits.reshape(-1, logits.size(-1)),
                     targets.reshape(-1),
@@ -462,12 +462,18 @@ def bench_weights(
     if dest is not None:
         dest["weights"] = rows
 
-    fp16_backup = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    # Back up only eligible nn.Linear weights on CPU so sharded 2-GPU models restore in-place safely
+    linear_backup = {
+        name: mod.weight.data.detach().cpu().clone()
+        for name, mod in model.named_modules()
+        if isinstance(mod, torch.nn.Linear) and name.rsplit(".", 1)[-1] != "lm_head"
+    }
 
     def restore():
         with torch.no_grad():
-            model.load_state_dict(fp16_backup)
-            model.to(device)
+            for name, mod in model.named_modules():
+                if isinstance(mod, torch.nn.Linear) and name in linear_backup:
+                    mod.weight.data.copy_(linear_backup[name].to(mod.weight.device))
 
     configs = [(16, "fp16")] + [(b, m) for b in bits_list for m in METHODS]
     row_by_key: Dict[tuple, dict] = {}
@@ -562,6 +568,8 @@ def main() -> None:
     parser.add_argument("--gsm8k-n", type=int, default=50)
     parser.add_argument("--skip-gsm8k", action="store_true", help="only run fast WikiText-2 PPL evals")
     parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--device-map", choices=["single", "auto"], default="auto",
+                        help="Use 'auto' to shard 7B/8B models across multiple GPUs without OOM")
     parser.add_argument("--out", default="artifacts/e8_quant_results.json")
     args = parser.parse_args()
 
@@ -605,12 +613,27 @@ def main() -> None:
             gsm_probs = list(load_dataset("openai/gsm8k", "main", split="test").select(range(args.gsm8k_n)))
 
         for model_id in model_list:
-            print(f"\n[{_ts()}] Loading model {model_id} on {device} (fp16)...", flush=True)
+            use_auto_map = (
+                device.type == "cuda"
+                and args.device_map == "auto"
+                and torch.cuda.device_count() > 1
+            )
+            print(
+                f"\n[{_ts()}] Loading model {model_id} "
+                f"({'device_map=auto across ' + str(torch.cuda.device_count()) + ' GPUs' if use_auto_map else 'on ' + str(device)}) (fp16)...",
+                flush=True,
+            )
             tokenizer = AutoTokenizer.from_pretrained(model_id)
             if tokenizer.pad_token is None:
                 tokenizer.pad_token = tokenizer.eos_token
-            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float16).to(device)
+            if use_auto_map:
+                model = AutoModelForCausalLM.from_pretrained(
+                    model_id, dtype=torch.float16, device_map="auto", low_cpu_mem_usage=True
+                )
+            else:
+                model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float16).to(device)
             model.eval()
+            input_device = next(model.parameters()).device
 
             print(f"[{_ts()}] Loading Salesforce/wikitext (wikitext-2-raw-v1 test)...", flush=True)
             chunks = _load_wikitext_chunks(tokenizer, args.wikitext_tokens, args.seq_len)
@@ -625,7 +648,7 @@ def main() -> None:
 
             if "weights" in modes:
                 bench_weights(
-                    model, tokenizer, chunks, gsm_probs, device, llm_bits, args.group_size,
+                    model, tokenizer, chunks, gsm_probs, input_device, llm_bits, args.group_size,
                     batch_size=args.batch_size,
                     refine_scale=args.refine_scale,
                     max_ppl_for_gsm8k=args.max_ppl_for_gsm8k,
@@ -635,7 +658,7 @@ def main() -> None:
                 )
             if "kv" in modes:
                 bench_kv(
-                    model, tokenizer, chunks, gsm_probs, device, llm_bits, args.kv_group_size,
+                    model, tokenizer, chunks, gsm_probs, input_device, llm_bits, args.kv_group_size,
                     batch_size=args.batch_size,
                     sink_tokens=args.sink_tokens,
                     kv_center=not args.kv_no_center,

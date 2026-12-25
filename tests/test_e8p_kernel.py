@@ -107,7 +107,14 @@ def test_pack_model_e8p_qwen2():
         num_key_value_heads=2,
     )
     model = Qwen2ForCausalLM(cfg).eval()
-    stats = pack_model_linear_weights(model, bits=3, group_size=64, refine_scale=True, codec="e8p")
+    stats = pack_model_linear_weights(
+        model,
+        bits=3,
+        group_size=64,
+        refine_scale=True,
+        codec="e8p",
+        target_device=torch.device("cpu"),
+    )
     assert stats["compression_ratio"] > 4.5
     inp = torch.randint(0, 256, (2, 10))
     with torch.no_grad():

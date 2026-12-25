@@ -20,6 +20,7 @@ import torch.nn.functional as F
 
 from .e8_quant import (
     SCALE_REFINE_MULTS,
+    _get_rht_matrix,
     _pad_to_multiple,
     nearest_e8,
     rht_forward,
@@ -30,7 +31,12 @@ from .e8_triton import (
     e8_voronoi_gemv_triton,
     triton_available,
 )
-from .e8p_codec import pack_e8p_weight, unpack_e8p_weight
+from .e8p_codec import (
+    get_e8_root_tables,
+    get_e8p_tables,
+    pack_e8p_weight,
+    unpack_e8p_weight,
+)
 from .e8p_triton import e8p_dequant_triton, e8p_gemv_triton
 
 # Empirically calibrated Voronoi scale factors s_b for z = (x_rot / rms) * s_b
@@ -364,6 +370,12 @@ class PackedE8Linear(nn.Module):
             self.register_buffer("bias", bias.detach().to(torch.float16).contiguous())
         else:
             self.register_buffer("bias", None)
+        # Per-instance non-registered caches avoid dict lookups on every forward()
+        self._cached_q_key: Optional[Tuple[str, torch.dtype]] = None
+        self._cached_q: Optional[torch.Tensor] = None
+        self._cached_lut_key: Optional[str] = None
+        self._cached_lut: Optional[torch.Tensor] = None
+        self._cached_root_lut: Optional[torch.Tensor] = None
 
     @classmethod
     def from_linear(
@@ -374,17 +386,24 @@ class PackedE8Linear(nn.Module):
         seed: int = 0,
         refine_scale: bool = True,
         codec: str = "e8p",
+        target_device: Optional[torch.device] = None,
     ) -> "PackedE8Linear":
+        w_src = linear.weight.data
+        orig_w_dev = w_src.device
+        if target_device is not None and w_src.device != target_device:
+            w_src = w_src.to(device=target_device)
         if codec == "e8p":
             with torch.no_grad():
                 primary_t, aux_t, scales_t, _, pad = pack_e8p_weight(
-                    linear.weight.data,
+                    w_src,
                     bits=bits,
                     group_size=group_size,
                     seed=seed,
                     refine_scale=refine_scale,
                 )
                 bias = linear.bias.data if linear.bias is not None else None
+                if bias is not None and target_device is not None:
+                    bias = bias.to(device=target_device)
             return cls(
                 in_features=linear.in_features,
                 out_features=linear.out_features,
@@ -402,7 +421,7 @@ class PackedE8Linear(nn.Module):
             raise ValueError(f"3-bit coalesced packing requires group_size % 32 == 0, got {group_size}")
         with torch.no_grad():
             packed_rm, scales_rm, _, pad = pack_e8_tensor(
-                linear.weight.data,
+                w_src,
                 bits=bits,
                 group_size=group_size,
                 seed=seed,
@@ -411,6 +430,9 @@ class PackedE8Linear(nn.Module):
             packed_t = transpose_pack_for_gpu(packed_rm, bits)
             scales_t = scales_rm.transpose(0, 1).contiguous()  # (n_groups, N)
             bias = linear.bias.data if linear.bias is not None else None
+            if bias is not None and target_device is not None:
+                bias = bias.to(device=target_device)
+        _ = orig_w_dev
         return cls(
             in_features=linear.in_features,
             out_features=linear.out_features,
@@ -470,11 +492,27 @@ class PackedE8Linear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
         xp = F.pad(x, (0, self.pad)) if self.pad else x
-        x_rot = rht_forward(xp, block_size=self.group_size, seed=self.seed, keep_dtype=x.is_cuda)
+        if xp.is_cuda and xp.dtype in (torch.float16, torch.bfloat16):
+            q_key = (str(xp.device), xp.dtype)
+            if self._cached_q_key != q_key or self._cached_q is None:
+                self._cached_q, _ = _get_rht_matrix(
+                    self.group_size, self.seed, xp.device, xp.dtype
+                )
+                self._cached_q_key = q_key
+            orig_s = xp.shape
+            xb = xp.reshape(*orig_s[:-1], orig_s[-1] // self.group_size, self.group_size)
+            x_rot = torch.matmul(xb, self._cached_q).reshape(orig_s)
+        else:
+            x_rot = rht_forward(xp, block_size=self.group_size, seed=self.seed, keep_dtype=x.is_cuda)
 
         if x_rot.is_cuda and triton_available():
             m = x_rot.reshape(-1, x_rot.shape[-1]).shape[0]
             if self.codec == "e8p":
+                lut_key = str(x_rot.device)
+                if self._cached_lut_key != lut_key or self._cached_lut is None:
+                    _, _, self._cached_lut, _ = get_e8p_tables(x_rot.device)
+                    _, self._cached_root_lut, _ = get_e8_root_tables(x_rot.device)
+                    self._cached_lut_key = lut_key
                 if m <= 16:
                     out = e8p_gemv_triton(
                         x_rot,
@@ -484,6 +522,8 @@ class PackedE8Linear(nn.Module):
                         bits=self.bits,
                         group_size=self.group_size,
                         bias=self.bias,
+                        lut_packed=self._cached_lut,
+                        root_lut_packed=self._cached_root_lut,
                     )
                     return out.to(orig_dtype)
                 w_rot = e8p_dequant_triton(
@@ -493,6 +533,8 @@ class PackedE8Linear(nn.Module):
                     bits=self.bits,
                     group_size=self.group_size,
                     out_dtype=x_rot.dtype,
+                    lut_packed=self._cached_lut,
+                    root_lut_packed=self._cached_root_lut,
                 )
                 bias = self.bias.to(x_rot.dtype) if self.bias is not None else None
                 return F.linear(x_rot, w_rot, bias).to(orig_dtype)
@@ -544,8 +586,14 @@ def pack_model_linear_weights(
     seed: int = 42,
     refine_scale: bool = True,
     codec: str = "e8p",
+    target_device: Optional[torch.device] = None,
 ) -> Dict[str, float]:
-    """Replace eligible nn.Linear layers in-place with real bit-packed PackedE8Linear."""
+    """Replace eligible nn.Linear layers in-place with real bit-packed PackedE8Linear.
+
+    When `target_device` is set (e.g. `cuda:0` for an 8B model loaded on CPU), each layer is
+    encoded on `target_device`, its FP16 copy is dropped immediately, and remaining small
+    modules (embeddings, norms, lm_head) are moved to `target_device` at the end.
+    """
     exclude_set = set(exclude)
     targets = []
     for idx, (name, mod) in enumerate(model.named_modules()):
@@ -570,9 +618,13 @@ def pack_model_linear_weights(
             seed=seed + idx,
             refine_scale=refine_scale,
             codec=codec,
+            target_device=target_device,
         )
         packed_bytes += packed_mod.memory_bytes(include_bias=True)
         _set_submodule(model, name, packed_mod)
+
+    if target_device is not None:
+        model.to(target_device)
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()

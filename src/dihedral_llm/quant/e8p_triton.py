@@ -245,6 +245,8 @@ def e8p_gemv_triton(
     bits: int,
     group_size: int,
     bias: Optional[torch.Tensor] = None,
+    lut_packed: Optional[torch.Tensor] = None,
+    root_lut_packed: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Fast L1-resident E8P Triton GEMV for small-batch CUDA decode."""
     if not triton_available():
@@ -256,18 +258,23 @@ def e8p_gemv_triton(
     x_2d = x_rot.contiguous().reshape(-1, k)
     m = x_2d.shape[0]
 
-    _, _, lut_packed, _ = get_e8p_tables(x_rot.device)
-    _, root_lut_packed, _ = get_e8_root_tables(x_rot.device)
+    if lut_packed is None:
+        _, _, lut_packed, _ = get_e8p_tables(x_rot.device)
+    if root_lut_packed is None:
+        _, root_lut_packed, _ = get_e8_root_tables(x_rot.device)
 
-    block_n = 64 if n <= 512 else 128
-    num_warps = 2 if block_n == 64 else 4
-    if n <= 512:
-        split_k = 8
-    elif n <= 2048:
-        split_k = 4
+    # Eliminate split-K partial-sum & reduction launches on small KV-proj layers
+    if n <= 1024:
+        block_n = 32
+        num_warps = 2
+        split_k = 1
     elif n <= 4096:
+        block_n = 64
+        num_warps = 2
         split_k = 2
     else:
+        block_n = 128
+        num_warps = 4
         split_k = 1
     split_k = max(1, min(split_k, n_groups))
     g_per_split = (n_groups + split_k - 1) // split_k
@@ -323,6 +330,8 @@ def e8p_dequant_triton(
     bits: int,
     group_size: int,
     out_dtype: torch.dtype = torch.float16,
+    lut_packed: Optional[torch.Tensor] = None,
+    root_lut_packed: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Dequantize coalesced E8P weight buffers to (N, K) on CUDA via Triton."""
     if not triton_available():
@@ -334,8 +343,10 @@ def e8p_dequant_triton(
     block_n = 128 if n >= 128 else 64
     out = torch.empty((n, k), device=primary_t.device, dtype=out_dtype)
 
-    _, _, lut_packed, _ = get_e8p_tables(primary_t.device)
-    _, root_lut_packed, _ = get_e8_root_tables(primary_t.device)
+    if lut_packed is None:
+        _, _, lut_packed, _ = get_e8p_tables(primary_t.device)
+    if root_lut_packed is None:
+        _, root_lut_packed, _ = get_e8_root_tables(primary_t.device)
     aux_arg = aux_t if aux_t is not None else primary_t
 
     _e8p_dequant_kernel[(triton.cdiv(n, block_n), k8)](

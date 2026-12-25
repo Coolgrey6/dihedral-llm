@@ -26,44 +26,52 @@ from dihedral_llm.quant import PackedE8Linear, pack_model_linear_weights, triton
 
 
 class GPUPowerSampler:
-    """Background GPU power sampler using pynvml with nvidia-smi fallback."""
+    """Background GPU power sampler summing Watts across one or more CUDA devices."""
 
-    def __init__(self, device_idx: int = 0, interval_s: float = 0.05) -> None:
-        self.device_idx = device_idx
+    def __init__(self, device_indices: Tuple[int, ...] = (0,), interval_s: float = 0.05) -> None:
+        self.device_indices = tuple(device_indices)
         self.interval_s = interval_s
         self.samples_w: List[float] = []
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._nvml_handle = None
+        self._nvml_handles: List[object] = []
         self._nvml = None
         try:
             import pynvml  # type: ignore
 
             pynvml.nvmlInit()
-            self._nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(device_idx)
+            self._nvml_handles = [
+                pynvml.nvmlDeviceGetHandleByIndex(i) for i in self.device_indices
+            ]
             self._nvml = pynvml
         except Exception:
             self._nvml = None
 
     def _read_watts(self) -> Optional[float]:
-        if self._nvml is not None and self._nvml_handle is not None:
+        if self._nvml is not None and self._nvml_handles:
             try:
-                return float(self._nvml.nvmlDeviceGetPowerUsage(self._nvml_handle)) / 1000.0
+                return sum(
+                    float(self._nvml.nvmlDeviceGetPowerUsage(h)) / 1000.0
+                    for h in self._nvml_handles
+                )
             except Exception:
                 return None
         try:
-            out = subprocess.check_output(
-                [
-                    "nvidia-smi",
-                    f"--id={self.device_idx}",
-                    "--query-gpu=power.draw",
-                    "--format=csv,noheader,nounits",
-                ],
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=1.0,
-            ).strip()
-            return float(out)
+            total = 0.0
+            for idx in self.device_indices:
+                out = subprocess.check_output(
+                    [
+                        "nvidia-smi",
+                        f"--id={idx}",
+                        "--query-gpu=power.draw",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.0,
+                ).strip()
+                total += float(out)
+            return total
         except Exception:
             return None
 
@@ -177,6 +185,14 @@ def bench_single_layers(
     return results
 
 
+def _active_cuda_indices(model: nn.Module) -> Tuple[int, ...]:
+    idxs = set()
+    for t in list(model.parameters()) + list(model.buffers()):
+        if t.is_cuda:
+            idxs.add(t.device.index if t.device.index is not None else 0)
+    return tuple(sorted(idxs)) if idxs else (0,)
+
+
 def bench_model_energy(
     model_name: str,
     bits_list: List[int],
@@ -185,38 +201,76 @@ def bench_model_energy(
     codec: str = "e8p",
     gen_tokens: int = 128,
     runs: int = 3,
+    device_map: str = "auto",
 ) -> List[Dict[str, object]]:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     results: List[Dict[str, object]] = []
     prompt = "Explain why optimal sphere packing in 8 dimensions reduces rounding error in neural networks."
     tok = AutoTokenizer.from_pretrained(model_name)
-    inp = tok(prompt, return_tensors="pt").to(device)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+
+    use_auto_fp16 = (
+        device.type == "cuda"
+        and device_map == "auto"
+        and torch.cuda.device_count() > 1
+    )
 
     print(f"\n## End-to-End Model VRAM, Throughput & GPU Energy ({model_name}, codec={codec})")
-    print("| Format | VRAM Alloc (MB) | Peak VRAM (MB) | tok/s | Avg Power (W) | J/token | Wh/1K tok |")
-    print("|---|---:|---:|---:|---:|---:|---:|")
+    print("| Format | GPUs | VRAM Alloc (MB) | Peak VRAM (MB) | tok/s | Total Power (W) | J/token | Wh/1K tok |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|")
 
     for mode in ["fp16"] + [f"e8_{b}b" for b in bits_list]:
         gc.collect()
         if device.type == "cuda":
-            torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats()
-
-        model = AutoModelForCausalLM.from_pretrained(
-            model_name, dtype=torch.float16
-        ).to(device).eval()
+            for i in range(torch.cuda.device_count()):
+                with torch.cuda.device(i):
+                    torch.cuda.empty_cache()
+                    torch.cuda.reset_peak_memory_stats()
 
         pack_stats: Dict[str, float] = {}
-        if mode != "fp16":
+        if mode == "fp16":
+            if use_auto_fp16:
+                model = AutoModelForCausalLM.from_pretrained(
+                    model_name, dtype=torch.float16, device_map="auto", low_cpu_mem_usage=True
+                ).eval()
+            else:
+                model = AutoModelForCausalLM.from_pretrained(
+                    model_name, dtype=torch.float16
+                ).to(device).eval()
+        else:
             bits = int(mode.split("_")[1].rstrip("b"))
-            pack_stats = pack_model_linear_weights(
-                model, bits=bits, group_size=group_size, refine_scale=True, codec=codec
-            )
+            if device.type == "cuda":
+                # Stream-pack layer-by-layer onto GPU 0 so even 8B models fit on ONE single T4!
+                model = AutoModelForCausalLM.from_pretrained(
+                    model_name, dtype=torch.float16, low_cpu_mem_usage=True
+                ).eval()
+                pack_stats = pack_model_linear_weights(
+                    model,
+                    bits=bits,
+                    group_size=group_size,
+                    refine_scale=True,
+                    codec=codec,
+                    target_device=torch.device("cuda:0"),
+                )
+            else:
+                model = AutoModelForCausalLM.from_pretrained(
+                    model_name, dtype=torch.float16
+                ).to(device).eval()
+                pack_stats = pack_model_linear_weights(
+                    model, bits=bits, group_size=group_size, refine_scale=True, codec=codec
+                )
+
+        input_dev = next(model.parameters()).device
+        inp = tok(prompt, return_tensors="pt").to(input_dev)
+        active_gpus = _active_cuda_indices(model) if device.type == "cuda" else ()
+        n_gpus = len(active_gpus) if device.type == "cuda" else 0
 
         if device.type == "cuda":
-            alloc_mb = torch.cuda.memory_allocated() / 1048576.0
-            torch.cuda.reset_peak_memory_stats()
+            alloc_mb = sum(torch.cuda.memory_allocated(i) for i in active_gpus) / 1048576.0
+            for i in active_gpus:
+                torch.cuda.reset_peak_memory_stats(i)
         else:
             alloc_mb = sum(
                 t.numel() * t.element_size()
@@ -228,13 +282,14 @@ def bench_model_energy(
             _ = model.generate(**inp, max_new_tokens=16, do_sample=False, pad_token_id=tok.eos_token_id)
         _sync(device)
 
-        sampler = GPUPowerSampler(device_idx=0) if device.type == "cuda" else None
+        sampler = GPUPowerSampler(device_indices=active_gpus) if device.type == "cuda" else None
         if sampler is not None:
             sampler.start()
         t0 = time.perf_counter()
         total_new = 0
+        sample_text = ""
         with torch.no_grad():
-            for _ in range(runs):
+            for run_idx in range(runs):
                 out = model.generate(
                     **inp,
                     min_new_tokens=gen_tokens,
@@ -243,10 +298,18 @@ def bench_model_energy(
                     pad_token_id=tok.eos_token_id,
                 )
                 total_new += out.shape[1] - inp["input_ids"].shape[1]
+                if run_idx == 0:
+                    sample_text = tok.decode(
+                        out[0, inp["input_ids"].shape[1] :], skip_special_tokens=True
+                    ).replace("\n", " ")[:140]
         _sync(device)
         elapsed_s = time.perf_counter() - t0
         avg_w = sampler.stop() if sampler is not None else None
-        peak_mb = torch.cuda.max_memory_allocated() / 1048576.0 if device.type == "cuda" else alloc_mb
+        peak_mb = (
+            sum(torch.cuda.max_memory_allocated(i) for i in active_gpus) / 1048576.0
+            if device.type == "cuda"
+            else alloc_mb
+        )
         tok_s = total_new / max(elapsed_s, 1e-6)
         j_tok = (avg_w / tok_s) if (avg_w is not None and tok_s > 0) else None
         wh_1k = (j_tok * 1000.0 / 3600.0) if j_tok is not None else None
@@ -255,12 +318,16 @@ def bench_model_energy(
         j_str = f"{j_tok:.3f}" if j_tok is not None else "n/a"
         wh_str = f"{wh_1k:.3f}" if wh_1k is not None else "n/a"
         print(
-            f"| {mode} | {alloc_mb:.1f} | {peak_mb:.1f} | {tok_s:.1f} | "
+            f"| {mode} | {n_gpus} | {alloc_mb:.1f} | {peak_mb:.1f} | {tok_s:.1f} | "
             f"{w_str} | {j_str} | {wh_str} |"
         )
+        if sample_text:
+            print(f"  sample[{mode}]: {sample_text}")
         results.append(
             {
                 "format": mode,
+                "n_gpus": n_gpus,
+                "active_gpus": list(active_gpus),
                 "pack_stats": pack_stats,
                 "vram_alloc_mb": round(alloc_mb, 2),
                 "vram_peak_mb": round(peak_mb, 2),
@@ -270,12 +337,15 @@ def bench_model_energy(
                 "wh_per_1k_tokens": round(wh_1k, 4) if wh_1k is not None else None,
                 "gen_tokens_total": total_new,
                 "elapsed_sec": round(elapsed_s, 3),
+                "sample_text": sample_text,
             }
         )
         del model
         gc.collect()
         if device.type == "cuda":
-            torch.cuda.empty_cache()
+            for i in range(torch.cuda.device_count()):
+                with torch.cuda.device(i):
+                    torch.cuda.empty_cache()
 
     return results
 
@@ -285,6 +355,7 @@ def main() -> None:
     parser.add_argument("--model", type=str, default="Qwen/Qwen2.5-1.5B-Instruct")
     parser.add_argument("--bits", type=int, nargs="+", default=[2, 3, 4])
     parser.add_argument("--codec", type=str, choices=["e8p", "voronoi"], default="e8p")
+    parser.add_argument("--device-map", type=str, choices=["auto", "single"], default="auto")
     parser.add_argument("--group-size", type=int, default=64)
     parser.add_argument("--gen-tokens", type=int, default=128)
     parser.add_argument("--runs", type=int, default=3)
@@ -296,12 +367,13 @@ def main() -> None:
     payload: Dict[str, object] = {
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "gpu_count": torch.cuda.device_count() if torch.cuda.is_available() else 0,
         "triton_available": triton_available(),
         "codec": args.codec,
         "bits": args.bits,
         "group_size": args.group_size,
         "layers": bench_single_layers(
-            [(256, 1536), (4096, 4096), (11008, 4096)],
+            [(256, 1536), (4096, 4096), (11008, 4096), (14336, 4096)],
             args.bits,
             device,
             args.group_size,
@@ -318,6 +390,7 @@ def main() -> None:
             codec=args.codec,
             gen_tokens=args.gen_tokens,
             runs=args.runs,
+            device_map=args.device_map,
         )
 
     if args.out:
