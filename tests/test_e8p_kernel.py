@@ -164,20 +164,21 @@ def test_e8p_triton_matches_pytorch_reference():
             )
             assert torch.allclose(w_tri, w_ref, atol=1e-2, rtol=1e-2), f"dequant {n}x{k} b={bits}"
 
-            x_rot = torch.randn(4, k, device="cuda", dtype=torch.float16)
-            y_ref = F.linear(x_rot, w_ref, plin.bias)
-            y_tri = e8p_gemv_triton(
-                x_rot,
-                plin.packed_weight,
-                plin.packed_aux,
-                plin.scales,
-                bits=bits,
-                group_size=64,
-                bias=plin.bias,
-            )
-            assert torch.allclose(y_tri, y_ref, atol=6e-2, rtol=6e-2), (
-                f"gemv {n}x{k} b={bits} max_diff={(y_tri - y_ref).abs().max().item()}"
-            )
+            for m in (1, 4, 8, 16, 25, 32):
+                x_rot = torch.randn(m, k, device="cuda", dtype=torch.float16)
+                y_ref = F.linear(x_rot, w_ref, plin.bias)
+                y_tri = e8p_gemv_triton(
+                    x_rot,
+                    plin.packed_weight,
+                    plin.packed_aux,
+                    plin.scales,
+                    bits=bits,
+                    group_size=64,
+                    bias=plin.bias,
+                )
+                assert torch.allclose(y_tri, y_ref, atol=6e-2, rtol=6e-2), (
+                    f"gemv/batched {n}x{k} b={bits} m={m} max_diff={(y_tri - y_ref).abs().max().item()}"
+                )
 
 
 def test_e8p_save_load_swap_roundtrip(tmp_path):

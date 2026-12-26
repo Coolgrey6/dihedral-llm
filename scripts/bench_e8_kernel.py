@@ -17,7 +17,7 @@ import os
 import subprocess
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -110,78 +110,85 @@ def bench_single_layers(
     device: torch.device,
     group_size: int = 64,
     codec: str = "e8p",
+    batch_sizes: Sequence[int] = (1,),
     warmup: int = 10,
     iters: int = 50,
 ) -> List[Dict[str, object]]:
     results: List[Dict[str, object]] = []
     dtype = torch.float16 if device.type in ("cuda", "mps") else torch.float32
 
-    print(f"\n## Single-Layer Decode Benchmark (M=1, codec={codec}, device={device}, triton={triton_available()})")
-    print("| Shape (N×K) | Format | Weight MB | Ratio | Latency ms | Eff. BW (GB/s) | Speedup |")
-    print("|---|---|---:|---:|---:|---:|---:|")
-
-    for n, k in shapes:
-        torch.manual_seed(0)
-        lin = nn.Linear(k, n, bias=False).to(device=device, dtype=dtype)
-        x = torch.randn(1, k, device=device, dtype=dtype)
-        fp16_bytes = n * k * 2
-
-        for _ in range(warmup):
-            _ = lin(x)
-        _sync(device)
-        t0 = time.perf_counter()
-        for _ in range(iters):
-            _ = lin(x)
-        _sync(device)
-        fp16_ms = (time.perf_counter() - t0) * 1000.0 / iters
-        fp16_bw = (fp16_bytes / 1e9) / (fp16_ms / 1e3)
+    for batch_m in batch_sizes:
         print(
-            f"| {n}×{k} | fp16 | {fp16_bytes/1048576:.2f} | 1.00× | "
-            f"{fp16_ms:.3f} | {fp16_bw:.1f} | 1.00× |"
+            f"\n## Single-Layer Decode Benchmark (M={batch_m}, codec={codec}, "
+            f"device={device}, triton={triton_available()})"
         )
-        results.append(
-            {
-                "shape": f"{n}x{k}",
-                "format": "fp16",
-                "weight_mb": round(fp16_bytes / 1048576.0, 2),
-                "compression_ratio": 1.0,
-                "latency_ms": round(fp16_ms, 4),
-                "effective_bw_gbs": round(fp16_bw, 2),
-                "speedup_vs_fp16": 1.0,
-            }
-        )
+        print("| Shape (N×K) | M | Format | Weight MB | Ratio | Latency ms | Eff. BW (GB/s) | Speedup |")
+        print("|---|---:|---|---:|---:|---:|---:|---:|")
 
-        for b in bits_list:
-            plin = PackedE8Linear.from_linear(
-                lin, bits=b, group_size=group_size, refine_scale=False, codec=codec
-            )
-            w_bytes = plin.memory_bytes(include_bias=False)
-            ratio = fp16_bytes / w_bytes
+        for n, k in shapes:
+            torch.manual_seed(0)
+            lin = nn.Linear(k, n, bias=False).to(device=device, dtype=dtype)
+            x = torch.randn(batch_m, k, device=device, dtype=dtype)
+            fp16_bytes = n * k * 2
+
             for _ in range(warmup):
-                _ = plin(x)
+                _ = lin(x)
             _sync(device)
             t0 = time.perf_counter()
             for _ in range(iters):
-                _ = plin(x)
+                _ = lin(x)
             _sync(device)
-            ms = (time.perf_counter() - t0) * 1000.0 / iters
-            bw = (w_bytes / 1e9) / (ms / 1e3)
-            speedup = fp16_ms / ms
+            fp16_ms = (time.perf_counter() - t0) * 1000.0 / iters
+            fp16_bw = (fp16_bytes / 1e9) / (fp16_ms / 1e3)
             print(
-                f"| {n}×{k} | e8_{b}b | {w_bytes/1048576:.2f} | {ratio:.2f}× | "
-                f"{ms:.3f} | {bw:.1f} | {speedup:.2f}× |"
+                f"| {n}×{k} | {batch_m} | fp16 | {fp16_bytes/1048576:.2f} | 1.00× | "
+                f"{fp16_ms:.3f} | {fp16_bw:.1f} | 1.00× |"
             )
             results.append(
                 {
                     "shape": f"{n}x{k}",
-                    "format": f"e8_{b}b",
-                    "weight_mb": round(w_bytes / 1048576.0, 2),
-                    "compression_ratio": round(ratio, 3),
-                    "latency_ms": round(ms, 4),
-                    "effective_bw_gbs": round(bw, 2),
-                    "speedup_vs_fp16": round(speedup, 3),
+                    "batch_m": int(batch_m),
+                    "format": "fp16",
+                    "weight_mb": round(fp16_bytes / 1048576.0, 2),
+                    "compression_ratio": 1.0,
+                    "latency_ms": round(fp16_ms, 4),
+                    "effective_bw_gbs": round(fp16_bw, 2),
+                    "speedup_vs_fp16": 1.0,
                 }
             )
+
+            for b in bits_list:
+                plin = PackedE8Linear.from_linear(
+                    lin, bits=b, group_size=group_size, refine_scale=False, codec=codec
+                )
+                w_bytes = plin.memory_bytes(include_bias=False)
+                ratio = fp16_bytes / w_bytes
+                for _ in range(warmup):
+                    _ = plin(x)
+                _sync(device)
+                t0 = time.perf_counter()
+                for _ in range(iters):
+                    _ = plin(x)
+                _sync(device)
+                ms = (time.perf_counter() - t0) * 1000.0 / iters
+                bw = (w_bytes / 1e9) / (ms / 1e3)
+                speedup = fp16_ms / ms
+                print(
+                    f"| {n}×{k} | {batch_m} | e8_{b}b | {w_bytes/1048576:.2f} | {ratio:.2f}× | "
+                    f"{ms:.3f} | {bw:.1f} | {speedup:.2f}× |"
+                )
+                results.append(
+                    {
+                        "shape": f"{n}x{k}",
+                        "batch_m": int(batch_m),
+                        "format": f"e8_{b}b",
+                        "weight_mb": round(w_bytes / 1048576.0, 2),
+                        "compression_ratio": round(ratio, 3),
+                        "latency_ms": round(ms, 4),
+                        "effective_bw_gbs": round(bw, 2),
+                        "speedup_vs_fp16": round(speedup, 3),
+                    }
+                )
     return results
 
 
@@ -369,6 +376,8 @@ def main() -> None:
     parser.add_argument("--group-size", type=int, default=64)
     parser.add_argument("--gen-tokens", type=int, default=128)
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1],
+                        help="Decode batch sizes M to benchmark for single-layer kernels (e.g. 1 4 8 16 32)")
     parser.add_argument("--layers-only", action="store_true")
     parser.add_argument("--out", type=str, default="")
     args = parser.parse_args()
@@ -388,6 +397,7 @@ def main() -> None:
             device,
             args.group_size,
             codec=args.codec,
+            batch_sizes=args.batch_sizes,
         ),
     }
     if not args.layers_only:

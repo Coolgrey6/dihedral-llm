@@ -513,7 +513,7 @@ class PackedE8Linear(nn.Module):
                     _, _, self._cached_lut, _ = get_e8p_tables(x_rot.device)
                     _, self._cached_root_lut, _ = get_e8_root_tables(x_rot.device)
                     self._cached_lut_key = lut_key
-                if m <= 16:
+                if m <= 64:
                     out = e8p_gemv_triton(
                         x_rot,
                         self.packed_weight,
