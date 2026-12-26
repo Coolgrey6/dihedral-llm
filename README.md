@@ -6,7 +6,7 @@ Bit-packed **E₈ lattice quantization** and **fused Triton CUDA decode kernels*
 - **Attribution & scope:** Pass 3–5 quantization (`src/dihedral_llm/quant/`) builds on classical E₈ lattice geometry and established quantization methods — Conway–Sloane $O(8)$ decoding (1982), QuIP#-style 2 KiB `E8P` codebooks (Tseng et al., 2024), GPTQ/LDLQ (Frantar et al., 2023), and KIVI KV-cache layout (Liu et al., 2024) — contributing our open-source fused `E8P`/`E8S` Triton CUDA kernels, zero-copy QKV+MLP fusion, real bit-packed `PackedE8KVCache`, unified Block-8 `GPTQ`, and NVML hardware receipts. DihedralCore's original Series A/S priors (Green parity, 14-step clock, 600-cell/folding, and pure-math [Series S10](https://www.dihedralcore.com/series-s10)) live separately in `src/dihedral_llm/geometry/` (Pass 1–2 below).
 - **License:** Open-source under `AGPL-3.0-or-later` ([`LICENSE`](LICENSE), [`docs/LICENSING.md`](docs/LICENSING.md)). Commercial non-AGPL licenses are available for proprietary products and hosted services.
 
-**Links:** [Interactive Hub & Receipts](https://www.dihedralcore.com/llm/) · [Live Llama-3.1-8B ZeroGPU Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-llama-arena) · [Qwen2.5-1.5B Adapter Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-arena) · [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md) · [`paper/dihedral_e8_paper.md`](paper/dihedral_e8_paper.md) · [Kaggle Notebook](notebooks/kaggle_e8_quant_bench.ipynb) · [`docs/LICENSING.md`](docs/LICENSING.md)
+**Links:** [Interactive Hub & Receipts](https://www.dihedralcore.com/llm/) · [Live Llama-3.1-8B ZeroGPU Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-llama-arena) · [Qwen2.5-1.5B Adapter Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-arena) · [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md) · [`paper/dihedral_e8_paper.md`](paper/dihedral_e8_paper.md) · [Kaggle Notebook](notebooks/kaggle_e8_quant_bench.ipynb) · [`docs/LICENSING.md`](docs/LICENSING.md) · [Fund GPU Benchmarks (Donate)](https://donate.stripe.com/4gM14ofxP8xVf2a8pU1kA00)
 
 ---
 
@@ -124,6 +124,14 @@ python scripts/bench_e8_quant.py --mode kv --model Qwen/Qwen2.5-1.5B-Instruct --
 ```
 
 **Real next milestones:** CUDA-graph capture for short-context `packed_e8p_kv_attention`, batched A100/H100/L40S throughput benchmarks, end-to-end `vLLM`/FlashAttention integration, and 70B-class evaluation.
+
+---
+
+## Support Open-Source GPU Benchmarks
+
+All code, benchmark harnesses, and pre-packed model downloads remain **free and open**. If these Triton CUDA kernels or receipts help your research or lower your GPU spend, you can make a voluntary contribution to fund cloud A100/H100 benchmarks (`Llama-3.3-70B`, `Qwen2.5-Coder-32B`, and CUDA-graph KV-cache fusion):
+
+- **Donate (Choose Any Amount via Stripe):** https://donate.stripe.com/4gM14ofxP8xVf2a8pU1kA00
 
 ---
 

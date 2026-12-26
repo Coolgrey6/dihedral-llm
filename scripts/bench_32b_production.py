@@ -353,7 +353,7 @@ python3 scripts/dihedral_serve.py \\
 
 - **Weights:** {notice}
 - **Code & Kernels:** Open-source under `AGPL-3.0-or-later` at [`Coolgrey6/dihedral-llm`](https://github.com/Coolgrey6/dihedral-llm). Commercial non-AGPL licenses & custom model/GPU benchmarking are available (`donniebugden75@gmail.com`).
-- **Support Open-Source GPU Benchmarks:** Downloads are free. If these compressed weights or Triton kernels save your team GPU spend or electricity, you can fund future cloud A100/H100 benchmarks & open releases here: {donate_url}
+- **Support Open-Source GPU Benchmarks:** Downloads are free. If these compressed weights or Triton kernels save your team GPU spend or electricity, you can fund future cloud A100/H100 benchmarks & open releases here: [Support & Receipts]({donate_url}) · [Direct Stripe Donation](https://donate.stripe.com/4gM14ofxP8xVf2a8pU1kA00)
 """
     (save_dir / "README.md").write_text(card, encoding="utf-8")
 
