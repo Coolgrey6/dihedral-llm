@@ -266,3 +266,53 @@ Using exact Block-8 Cholesky error feedback in the RHT-rotated domain (`src/dihe
 | `general_history` | 160 | 9.1 | 66.7 W | **7.340** | Fluent — **RTN refusal eliminated** (cites Korkine & Zolotarev 1877) |
 | `math_word_problem` | 149 | 9.1 | 66.8 W | **7.350** | Fluent step-by-step arithmetic |
 | `sqrt_pi` | 122 | 9.0 | 66.6 W | **7.409** | *Honest limit:* still starts slightly wobbly on `√π` vs 4-bit E8P's exact 11 digits |
+
+---
+
+## 7. Pass 4 & Pass 5: Fused QKV+MLP `E8P`, Real Bit-Packed `PackedE8KVCache`, Fused KV Attention & Unified Sub-2b/2b Block-8 GPTQ
+
+### 7.1 Pass 5 Pillar 1: Fused QKV+MLP vs Unfused vs FP16 (`meta-llama/Llama-3.1-8B-Instruct`, NVIDIA Tesla T4 NVML, commit `7b43f1c`)
+
+Zero-copy sibling projection fusion (`src/dihedral_llm/quant/e8_fused.py`, cutting `224 → 128` packed linear modules = **−42.9% fewer Triton launches & RHT transforms per token**) paired with `BLOCK_N=128` cache-line coalescing and dynamic `split_k` (`src/dihedral_llm/quant/e8p_triton.py`, commit `405d59c`), measured via NVML `GPUPowerSampler` (128 tokens × 2 runs):
+
+| Variant | GPUs | Linears | VRAM (MB) | tok/s | Total Power (W) | **J/token** | **Wh/1K tok** | **Δ Energy vs FP16** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fp16` | **2** | 225 | 15,316.5 | 14.68 | 119.6 | 8.146 | 2.263 | ref |
+| `e8p_3b_unfused` | 1 | 224 | 4,782.2 | 10.78 | 66.7 | 6.185 | 1.718 | −24.1% |
+| **`e8p_3b_fused`** | **1** | **128** | **4,788.4** | **12.92** | **66.5** | **5.146** | **1.429** | **−36.8%** |
+| `e8p_4b_unfused` | 1 | 224 | 5,585.9 | 10.95 | 66.6 | 6.083 | 1.690 | −25.3% |
+| **`e8p_4b_fused`** | **1** | **128** | **5,583.1** | **12.98** | **66.3** | **5.102** | **1.417** | **−37.4%** |
+
+**Single-layer `M=1` T4 kernel latency (commit `405d59c`, `BLOCK_N=128` coalescing + dynamic `split_k`):**
+- `4096×14336` (`down_proj`): `fp16` `0.454 ms` | **`e8_3b` `0.368 ms` (`1.23×` faster than FP16)** | **`e8_4b` `0.387 ms` (`1.17×` faster than FP16)** (4.86× faster than earlier `BLOCK_N=32` `1.787 ms`)
+- `14336×4096` (`gate`/`up`): `fp16` `0.452 ms` | **`e8_3b` `0.410 ms` (`1.10×` faster than FP16)** | **`e8_4b` `0.421 ms` (`1.07×` faster than FP16)**
+- `4096×4096` (`q`/`o_proj`): `fp16` `0.143 ms` | `e8_3b` `0.220 ms` (`0.65×`) | `e8_4b` `0.221 ms` (`0.65×`)
+- **Batched `M=8..32` transposed Tensor-Core path (`e8p_dequant_t_triton`, commit `f529610`):** `14336×4096` `M=32` `e8_3b` cut from `5.135 ms → 1.157 ms` (`4.44×` faster, flat across `M=8` `1.147 ms`, `M=16` `1.151 ms`, `M=32` `1.157 ms`).
+
+### 7.2 Pass 5 Pillar 2 & 2b: Real Bit-Packed `PackedE8KVCache` & Fused Zero-Materialization Triton KV Attention (`Llama-3.1-8B-Instruct`, commits `7b43f1c` & `7fa7341`)
+
+Replaces Pass 3's simulated FP16 `QuantizedKVCache` with real GPU-allocated `uint16` (2-bit) / `uint16+uint8` (3-bit) KIVI storage (`src/dihedral_llm/quant/e8_kv_packed.py`) and fused factored-RHT Triton decode attention (`src/dihedral_llm/quant/e8_kv_triton.py`, `31/31` CUDA tests passed, `< 3e-3` FP16 parity vs FP32 SDPA):
+
+| KV Format (`Llama-3.1-8B`, `H_q=32, H_kv=8, D=128`) | Seq Len | FP16 KV MB | Real Packed KV MB | Real Ratio | WikiText-2 PPL (on unrefined 3b wt) | Fused Triton Attn ms (vs FP16 SDPA) |
+|---|---:|---:|---:|---:|---:|---:|
+| `fp16_kv` (baseline) | 1,024 / 8,192 / 16,384 | 128 / 1,024 / 2,048 | 128 / 1,024 / 2,048 | 1.00× | 15.244 | `0.153` / `0.545` / `1.160 ms` |
+| **`e8p_kv_2b` (real `uint16`)** | 1,024 / 8,192 / 16,384 | 128 / 1,024 / 2,048 | **22.8 / 169.8 / 337.9** | **5.60× / 6.03× / 6.06×** | 18.308 | `1.108` / `1.121` / **`1.364 ms` (`0.85×`)** |
+| **`e8p_kv_3b` (real `u16+u8`)** | 1,024 / 8,192 / 16,384 | 128 / 1,024 / 2,048 | **30.7 / 233.7 / 465.6** | **4.17× / 4.38× / 4.40×** | **15.850 (+0.606)** | `1.097` / `1.155` / **`1.337 ms` (`0.87×`)** |
+
+*Honest systems note:* `packed_e8p_kv_attention` sits on a `~1.0 ms` eager-Python dispatch floor from `1K → 8K`, then scales only `+0.243 ms` (`2-bit`) / `+0.182 ms` (`3-bit`) from `8K → 16K` vs FP16 SDPA's `+0.615 ms` (**`2.5×–3.4×` flatter bandwidth slope**). CUDA graphs / C++ dispatch are needed to eliminate the `1.0 ms` short-context floor.
+
+### 7.3 Pass 5 Pillar 3: Unified Block-8 GPTQ Head-to-Head (`Qwen/Qwen2.5-3B-Instruct`, Note-17 Gate, commit `7b43f1c`)
+
+All methods share identical `64 × 512` WikiText-2 train calibration, identical Block-8 Cholesky Hessian (`damp=0.01`, `G=64`, seed `42`), and identical `32 × 512` held-out test evaluation:
+
+| Method | Codec | Payload bpp | Total bpp | H-Err Cut vs RTN | **WikiText-2 PPL (↓)** | Excess PPL vs FP16 | Note-17 Verdict vs Matched GPTQ Control |
+|---|---|---:|---:|---:|---:|---:|---|
+| `fp16` | `fp16` | 16.000 | 16.000 | — | **10.343** | 0.000 | reference |
+| **`gptq_e8p_3b`** | `e8p` | 3.000 | 3.250 | **−88.6%** | **11.381** | **+1.038** | **−87.7% excess PPL vs 3b E₈ RTN (`18.754`)** |
+| **`gptq_e8p_2b`** | `e8p` | 2.000 | 2.250 | **−92.0%** | **14.720** | **+4.377** | **BEATS `gptq_rot_scalar_2b` (`16.633`) by −30.4% excess PPL** |
+| `gptq_rot_scalar_2b` | `rot_scalar` | 2.000 | 2.250 | *(full GPTQ ctrl)* | 16.633 | +6.290 | Matched 2.25 bpp Note-17 control |
+| **`gptq_e8s_1.75b`** | `e8s` (`D₄⊕D₄`) | 1.750 | **2.000** | **−92.5%** | **17.614** | **+7.271** | **Exact 2.000 total bpp (`8.00×` true cut)** |
+| **`gptq_e8s_1.50b`** | `e8s` (`D₄⊕D₄`) | **1.500** | **1.750** | **−94.6%** | **25.679** | **+15.336** | **BEATS `gptq_bitnet_1.585b` (`28.150`) by −13.9% excess PPL with fewer bits** |
+| `gptq_bitnet_1.585b` | `rht_bitnet` | 1.585 | 1.835 | *(full GPTQ ctrl)* | 28.150 | +17.807 | Matched 1.58-bit BitNet Note-17 control |
+
+*(Without GPTQ calibration, Pass 4 commit `fd30afe` confirmed all sub-2.5b zero-shot RTN methods collapse on `Qwen2.5-3B`: `e8p_2b` `10,189`, `rht_bitnet_1.585b` `202,559`, `e8s_1.5b` `444,369`, `e8s_1.75b` `975,226`. Block-8 GPTQ rescues every format and reveals clean lattice wins at both 2.00b and 1.50b; `3-bit` and `2-bit GPTQ-E8P` remain the practical serving sweet spots while `1.50-bit E8S` at `25.679` PPL is a research proof point beating BitNet 1.58b at lower bit-rate.)*

@@ -255,11 +255,11 @@ if os.environ.get("DIHEDRAL_LLAMA_ARENA_NO_LOAD") != "1":
             f"| FP16 | {fp_mb:,.1f} MB | 1.00× | 1.00× (FP16) | {fp_tps:.1f} tok/s | {fp_s:.2f}s |\n"
             f"| **{label_3b}** | **{e3_mb:,.1f} MB** | **{r3:.2f}× smaller** | {kv3_s} | {e3_tps:.1f} tok/s | {e3_s:.2f}s |\n"
             f"| **{label_4b}** | **{e4_mb:,.1f} MB** | **{r4:.2f}× smaller** | {kv4_s} | {e4_tps:.1f} tok/s | {e4_s:.2f}s |\n\n"
-            f"*Reference dedicated 2× Tesla T4 NVML receipts:* "
-            f"FP16 `2× T4, 15.32 GB, 8.374 J/tok, 9.072 PPL` · "
-            f"3-bit GPTQ-E8P `1× T4, 4.76 GB, 7.31–7.41 J/tok (−12.8%), 9.890 PPL (−81.8% excess PPL vs rot_scalar)` · "
-            f"4-bit E8P `1× T4, 5.59 GB, 7.693 J/tok (−8.1%), 9.473 PPL (−43.5%)` · "
-            f"Pass 5 `down_proj` (`4096×14336`) Triton kernel: `0.368 ms` (`1.23×` faster than FP16 cuBLAS)."
+            f"*Reference Pass 5 dedicated 2× Tesla T4 NVML receipts (`7b43f1c` / `405d59c`):* "
+            f"FP16 `2× T4, 15.32 GB, 14.68 tok/s, 8.146 J/tok, 9.072 PPL` · "
+            f"3-bit Fused GPTQ-E8P `1× T4, 4.79 GB, 12.92 tok/s, 5.146 J/tok (−36.8%), 9.890 PPL (−81.8% excess PPL)` · "
+            f"4-bit Fused GPTQ-E8P `1× T4, 5.58 GB, 12.98 tok/s, 5.102 J/tok (−37.4%), 9.473 RTN PPL` · "
+            f"`down_proj` (`4096×14336`) Triton kernel: `0.368 ms` (`1.23×` faster than FP16 cuBLAS)."
         )
         return fp_txt, e3_txt, e4_txt, telemetry
 
@@ -286,9 +286,9 @@ if os.environ.get("DIHEDRAL_LLAMA_ARENA_NO_LOAD") != "1":
             run_btn = gr.Button("Compare FP16 vs 3-bit vs 4-bit E8P", variant="primary")
         telemetry_md = gr.Markdown("Click a starter example or enter a prompt to see live VRAM, KV ratio, and `tok/s`.")
         with gr.Row():
-            fp_out = gr.Textbox(label="FP16 Baseline (15.3 GB on T4)", lines=13)
-            e3_out = gr.Textbox(label=f"{label_3b} (4.8 GB on T4 · −12.8% J/tok)", lines=13)
-            e4_out = gr.Textbox(label=f"{label_4b} (5.6 GB on T4 · −8.1% J/tok)", lines=13)
+            fp_out = gr.Textbox(label="FP16 Baseline (15.3 GB · 2× T4)", lines=13)
+            e3_out = gr.Textbox(label=f"{label_3b} (4.8 GB · 1× T4 · −36.8% J/tok)", lines=13)
+            e4_out = gr.Textbox(label=f"{label_4b} (5.6 GB · 1× T4 · −37.4% J/tok)", lines=13)
         gr.Examples(examples=EXAMPLE_PROMPTS, inputs=[prompt_box])
 
         run_btn.click(
