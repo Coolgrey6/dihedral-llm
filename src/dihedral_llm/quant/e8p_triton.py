@@ -17,12 +17,24 @@ Includes TWO specialized decode paths:
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Dict, Optional
 
 import torch
 
 from .e8_triton import HAS_TRITON, triton_available
 from .e8p_codec import E8P_ALPHA3, E8P_ALPHA4, get_e8_root_tables, get_e8p_tables
+
+_SM_COUNT_CACHE: Dict[int, int] = {}
+
+
+def _device_sm_count(device: torch.device) -> int:
+    idx = int(device.index or 0)
+    cached = _SM_COUNT_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    sm = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+    _SM_COUNT_CACHE[idx] = sm
+    return sm
 
 if HAS_TRITON:
     import triton
@@ -486,8 +498,8 @@ def e8p_gemv_triton(
         _, root_lut_packed, _ = get_e8_root_tables(x_rot.device)
 
     # Always use BLOCK_N=128 (exact 128-byte coalesced cache lines for uint8 aux_t & uint16 primary_t)
-    # whenever N >= 1024, and dynamically scale split_k to saturate GPU SMs on wide-K layers like
-    # Llama-3.1-8B down_proj (4096x14336) and o_proj (4096x4096) while keeping split_k=1 on large N.
+    # whenever N >= 1024, and dynamically scale split_k to saturate the device's actual SM count
+    # (40 SMs on T4 -> 80/128 blocks; 108 on A100 -> 216/324 blocks; 132 on H100 -> 264/396 blocks).
     if n < 1024:
         block_n = 64
         num_warps = 2
@@ -495,11 +507,14 @@ def e8p_gemv_triton(
         block_n = 128
         num_warps = 4
     grid_n = triton.cdiv(n, block_n)
-    if grid_n >= 80:
+    sm_count = _device_sm_count(x_rot.device)
+    min_grid_n = max(80, 2 * sm_count)
+    if grid_n >= min_grid_n:
         split_k = 1
     else:
-        target_blocks = 128 if k >= 8192 else 80
-        split_k = min(8, max(1, (target_blocks + grid_n - 1) // grid_n))
+        target_blocks = max(128, 3 * sm_count) if k >= 8192 else min_grid_n
+        max_split = 16 if sm_count >= 80 else 8
+        split_k = min(max_split, max(1, (target_blocks + grid_n - 1) // grid_n))
     split_k = max(1, min(split_k, n_groups))
     g_per_split = (n_groups + split_k - 1) // split_k
 

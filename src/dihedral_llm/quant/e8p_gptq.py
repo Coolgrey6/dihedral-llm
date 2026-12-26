@@ -536,6 +536,7 @@ def calibrate_and_pack_model_e8p_gptq(
     verbose: bool = True,
     codec: str = "e8p",
     fuse_projections: bool = False,
+    offload_packed_during_calib: bool = False,
 ) -> Dict[str, Any]:
     """Sequentially calibrate and pack all eligible decoder nn.Linear layers via Block-8 GPTQ + E8P.
 
@@ -798,8 +799,8 @@ def calibrate_and_pack_model_e8p_gptq(
         captured_inputs = next_inputs
 
         del hess_by_key, count_by_key, seen_this_pass, name_to_key, key_uses_left, shared_h_rot_r
-        if target_device is None:
-            layers[l_idx] = layer
+        if target_device is None or offload_packed_during_calib:
+            layers[l_idx] = layer.to(cpu_dev) if offload_packed_during_calib else layer
         else:
             layers[l_idx] = layer.to(work_dev)
         if torch.cuda.is_available():
