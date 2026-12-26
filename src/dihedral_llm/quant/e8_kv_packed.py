@@ -137,8 +137,14 @@ class _PackedKVLayerState:
     def get_max_cache_shape(self) -> int:
         return -1
 
-    def get_mask_sizes(self, cache_position: torch.Tensor) -> Tuple[int, int]:
-        return self.seq_len + int(cache_position.shape[0]), 0
+    def get_mask_sizes(self, cache_position: Any) -> Tuple[int, int]:
+        if isinstance(cache_position, int):
+            q_len = cache_position
+        elif hasattr(cache_position, "ndim") and cache_position.ndim == 0:
+            q_len = int(cache_position.item())
+        else:
+            q_len = int(cache_position.shape[0])
+        return self.seq_len + q_len, 0
 
     def reset(self) -> None:
         self.seq_len = 0
@@ -215,9 +221,15 @@ class PackedE8KVCache(_HFCacheBase):
     def get_max_cache_shape(self, layer_idx: int = 0) -> int:
         return -1
 
-    def get_mask_sizes(self, cache_position: torch.Tensor, layer_idx: int = 0) -> Tuple[int, int]:
+    def get_mask_sizes(self, cache_position: Any, layer_idx: int = 0) -> Tuple[int, int]:
         kv_offset = 0
-        kv_length = self.get_seq_length(layer_idx) + int(cache_position.shape[0])
+        if isinstance(cache_position, int):
+            q_len = cache_position
+        elif hasattr(cache_position, "ndim") and cache_position.ndim == 0:
+            q_len = int(cache_position.item())
+        else:
+            q_len = int(cache_position.shape[0])
+        kv_length = self.get_seq_length(layer_idx) + q_len
         return kv_length, kv_offset
 
     def memory_bytes(self) -> int:

@@ -20,19 +20,27 @@ import gc
 import json
 import math
 import os
+import sys
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
 import torch
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+_SRC_DIR = str(Path(__file__).resolve().parent.parent / "src")
+for _p in (_SCRIPT_DIR, _SRC_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from bench_e8_kernel import GPUPowerSampler, _active_cuda_indices, _sync
 from dihedral_llm.quant import (
     PackedE8KVCache,
     calibrate_and_pack_model_e8p_gptq,
     pack_model_linear_weights,
 )
-from scripts.bench_e8_kernel import GPUPowerSampler, _active_cuda_indices, _sync
 
 
 def _load_wikitext_chunks(tokenizer, split: str, n_chunks: int, seq_len: int) -> List[torch.Tensor]:
@@ -201,6 +209,16 @@ def run_kv_bench(model_name: str, device: torch.device, seq_lengths: Sequence[in
     n_layers = int(cfg.num_hidden_layers)
     n_kv_heads = int(getattr(cfg, "num_key_value_heads", cfg.num_attention_heads))
     head_dim = int(cfg.hidden_size // cfg.num_attention_heads)
+
+    # Baseline FP16 KV PPL on the exact same 3-bit fused weights so KV delta is isolated cleanly
+    fp16_kv_ppl = _eval_ppl(model, chunks, work_dev)
+    fp16_bytes_per_tok = 2 * n_layers * n_kv_heads * head_dim * 2
+    out["fp16_kv_wikitext2_ppl_512"] = round(fp16_kv_ppl, 4)
+    print(
+        f"| fp16_kv (baseline) | {seq_lengths[0]} | {(fp16_bytes_per_tok * seq_lengths[0]) / 1048576.0:.1f} | "
+        f"{(fp16_bytes_per_tok * seq_lengths[0]) / 1048576.0:.1f} | 1.00× | {fp16_kv_ppl:.3f} |",
+        flush=True,
+    )
 
     for bits in (2, 3):
         # 1) Measure WikiText-2 PPL using incremental decode through real PackedE8KVCache
