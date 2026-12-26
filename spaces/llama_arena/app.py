@@ -183,18 +183,23 @@ if os.environ.get("DIHEDRAL_LLAMA_ARENA_NO_LOAD") != "1":
     print(f"Downloading pre-packed E8P layers from {PACKED_REPO_ID}...", flush=True)
     bundle_dir = snapshot_download(
         repo_id=PACKED_REPO_ID,
-        allow_patterns=["e8p_3b_gptq/*", "e8p_3b/*", "e8p_4b/*"],
+        allow_patterns=["e8p_3b_gptq/*", "e8p_4b_gptq/*", "e8p_3b/*", "e8p_4b/*"],
         token=HF_TOKEN,
     )
-    gptq_3b_dir = os.path.join(bundle_dir, "e8p_3b_gptq")
-    using_gptq_3b = os.path.isdir(gptq_3b_dir) and any(
-        fn.endswith(".safetensors") or fn.endswith(".pt") for fn in os.listdir(gptq_3b_dir)
-    )
-    dir_3b = gptq_3b_dir if using_gptq_3b else os.path.join(bundle_dir, "e8p_3b")
-    label_3b = "3-bit GPTQ-E8P" if using_gptq_3b else "3-bit E8P (RTN)"
+
+    def _pick_bundle(b: int) -> Tuple[str, str]:
+        g_dir = os.path.join(bundle_dir, f"e8p_{b}b_gptq")
+        if os.path.isdir(g_dir) and any(
+            fn.endswith(".safetensors") or fn.endswith(".pt") for fn in os.listdir(g_dir)
+        ):
+            return g_dir, f"{b}-bit GPTQ-E8P"
+        return os.path.join(bundle_dir, f"e8p_{b}b"), f"{b}-bit E8P (RTN)"
+
+    dir_3b, label_3b = _pick_bundle(3)
+    dir_4b, label_4b = _pick_bundle(4)
 
     raw_3b, _ = load_packed_e8_layers(dir_3b, device="cpu")
-    raw_4b, _ = load_packed_e8_layers(os.path.join(bundle_dir, "e8p_4b"), device="cpu")
+    raw_4b, _ = load_packed_e8_layers(dir_4b, device="cpu")
     target_names = sorted(raw_3b.keys())
     fp16_layers = extract_submodules(model, target_names)
 
@@ -203,7 +208,7 @@ if os.environ.get("DIHEDRAL_LLAMA_ARENA_NO_LOAD") != "1":
     install_submodules(model, fp16_layers, target_device=torch.device("cpu"))
     print(
         f"Ready: {len(target_names)} layers | 3b={label_3b} (fused={int(f3_stats['n_qkv_groups_fused'] + f3_stats['n_mlp_groups_fused'])} groups) | "
-        f"4b (fused={int(f4_stats['n_qkv_groups_fused'] + f4_stats['n_mlp_groups_fused'])} groups)",
+        f"4b={label_4b} (fused={int(f4_stats['n_qkv_groups_fused'] + f4_stats['n_mlp_groups_fused'])} groups)",
         flush=True,
     )
 
@@ -249,7 +254,7 @@ if os.environ.get("DIHEDRAL_LLAMA_ARENA_NO_LOAD") != "1":
             f"|---|---:|---:|---:|---:|---:|\n"
             f"| FP16 | {fp_mb:,.1f} MB | 1.00× | 1.00× (FP16) | {fp_tps:.1f} tok/s | {fp_s:.2f}s |\n"
             f"| **{label_3b}** | **{e3_mb:,.1f} MB** | **{r3:.2f}× smaller** | {kv3_s} | {e3_tps:.1f} tok/s | {e3_s:.2f}s |\n"
-            f"| **4-bit E8P** | **{e4_mb:,.1f} MB** | **{r4:.2f}× smaller** | {kv4_s} | {e4_tps:.1f} tok/s | {e4_s:.2f}s |\n\n"
+            f"| **{label_4b}** | **{e4_mb:,.1f} MB** | **{r4:.2f}× smaller** | {kv4_s} | {e4_tps:.1f} tok/s | {e4_s:.2f}s |\n\n"
             f"*Reference dedicated 2× Tesla T4 NVML receipts:* "
             f"FP16 `2× T4, 15.32 GB, 8.374 J/tok, 9.072 PPL` · "
             f"3-bit GPTQ-E8P `1× T4, 4.76 GB, 7.31–7.41 J/tok (−12.8%), 9.890 PPL (−81.8% excess PPL vs rot_scalar)` · "
@@ -271,7 +276,7 @@ if os.environ.get("DIHEDRAL_LLAMA_ARENA_NO_LOAD") != "1":
             lines=3,
         )
         with gr.Row():
-            max_tok = gr.Slider(32, 256, value=160, step=16, label="Max new tokens")
+            max_tok = gr.Slider(32, 320, value=224, step=16, label="Max new tokens")
             temp = gr.Slider(0.0, 0.8, value=0.0, step=0.05, label="Temperature (0 = greedy)")
             kv_drop = gr.Dropdown(
                 choices=list(KV_MODES.keys()),
@@ -283,7 +288,7 @@ if os.environ.get("DIHEDRAL_LLAMA_ARENA_NO_LOAD") != "1":
         with gr.Row():
             fp_out = gr.Textbox(label="FP16 Baseline (15.3 GB on T4)", lines=13)
             e3_out = gr.Textbox(label=f"{label_3b} (4.8 GB on T4 · −12.8% J/tok)", lines=13)
-            e4_out = gr.Textbox(label="4-bit E8P (5.6 GB on T4 · −8.1% J/tok)", lines=13)
+            e4_out = gr.Textbox(label=f"{label_4b} (5.6 GB on T4 · −8.1% J/tok)", lines=13)
         gr.Examples(examples=EXAMPLE_PROMPTS, inputs=[prompt_box])
 
         run_btn.click(
