@@ -40,6 +40,7 @@ from dihedral_llm.quant import (
     PackedE8KVCache,
     calibrate_and_pack_model_e8p_gptq,
     pack_model_linear_weights,
+    packed_e8p_kv_attention,
 )
 
 
@@ -343,10 +344,79 @@ def run_gptq_sub2bit_bench(
     return {"model": model_name, "n_calib": n_calib, "n_eval": n_eval, "rows": rows}
 
 
+def run_kv_attn_bench(
+    device: torch.device,
+    seq_lengths: Sequence[int] = (1024, 4096, 8192, 16384),
+    h_q: int = 32,
+    h_kv: int = 8,
+    head_dim: int = 128,
+    iters: int = 50,
+) -> Dict[str, Any]:
+    """Benchmark fused zero-materialization Triton `packed_e8p_kv_attention` vs FP16 SDPA (Llama-3.1-8B GQA)."""
+    print(f"\n## Pass 5 Pillar 2b: Fused Zero-Materialization KV Attention vs FP16 SDPA (H_q={h_q}, H_kv={h_kv}, D={head_dim})")
+    print("| Seq Len | Format | KV Layer MB | Ratio | Latency (ms) | Speedup vs FP16 |")
+    print("|---:|---|---:|---:|---:|---:|")
+    rows: List[Dict[str, Any]] = []
+    gqa = h_q // h_kv
+
+    for slen in seq_lengths:
+        _clear_cuda()
+        torch.manual_seed(42)
+        q = torch.randn(1, h_q, 1, head_dim, device=device, dtype=torch.float16)
+        k_fp16 = torch.randn(1, h_kv, slen, head_dim, device=device, dtype=torch.float16)
+        v_fp16 = torch.randn(1, h_kv, slen, head_dim, device=device, dtype=torch.float16)
+
+        # Reference FP16 SDPA (PyTorch 2.x GQA enable_gqa or repeat_interleave)
+        k_exp = k_fp16.repeat_interleave(gqa, dim=1)
+        v_exp = v_fp16.repeat_interleave(gqa, dim=1)
+        with torch.no_grad():
+            for _ in range(10):
+                _ = torch.nn.functional.scaled_dot_product_attention(q, k_exp, v_exp)
+            _sync(device)
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                _ = torch.nn.functional.scaled_dot_product_attention(q, k_exp, v_exp)
+            _sync(device)
+        fp16_ms = (time.perf_counter() - t0) * 1000.0 / iters
+        fp16_mb = (k_fp16.numel() * 2 + v_fp16.numel() * 2) / 1048576.0
+        print(f"| {slen} | fp16_sdpa | {fp16_mb:.2f} | 1.00× | {fp16_ms:.3f} | 1.00× |", flush=True)
+        rows.append({"seq_len": slen, "format": "fp16_sdpa", "kv_mb": round(fp16_mb, 3), "ratio": 1.0, "ms": round(fp16_ms, 4), "speedup": 1.0})
+        del k_exp, v_exp
+
+        for bits in (2, 3):
+            cache = PackedE8KVCache(bits=bits, k_group_size=32, sink_tokens=4, center=True, seed=42)
+            cache.update(k_fp16, v_fp16, layer_idx=0)
+            with torch.no_grad():
+                for _ in range(10):
+                    _ = packed_e8p_kv_attention(q, cache, layer_idx=0)
+                _sync(device)
+                t0 = time.perf_counter()
+                for _ in range(iters):
+                    _ = packed_e8p_kv_attention(q, cache, layer_idx=0)
+                _sync(device)
+            ms = (time.perf_counter() - t0) * 1000.0 / iters
+            kv_mb = cache.memory_bytes() / 1048576.0
+            ratio = cache.compression_ratio()
+            spd = fp16_ms / max(ms, 1e-6)
+            print(f"| {slen} | e8p_kv_{bits}b_fused | {kv_mb:.2f} | {ratio:.2f}× | {ms:.3f} | {spd:.2f}× |", flush=True)
+            rows.append({
+                "seq_len": slen,
+                "format": f"e8p_kv_{bits}b_fused",
+                "kv_mb": round(kv_mb, 3),
+                "ratio": round(ratio, 3),
+                "ms": round(ms, 4),
+                "speedup": round(spd, 3),
+            })
+            del cache
+        del q, k_fp16, v_fp16
+        _clear_cuda()
+    return {"h_q": h_q, "h_kv": h_kv, "head_dim": head_dim, "rows": rows}
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Pass 5 Master Benchmark (Fusion, Real Packed KV, Sub-2b/2b GPTQ).")
+    parser = argparse.ArgumentParser(description="Pass 5 Master Benchmark (Fusion, Real Packed KV, Fused KV Attn, Sub-2b/2b GPTQ).")
     parser.add_argument("--model", type=str, default="Qwen/Qwen2.5-3B-Instruct")
-    parser.add_argument("--modes", nargs="+", choices=["fusion", "kv", "gptq"], default=["fusion", "kv", "gptq"])
+    parser.add_argument("--modes", nargs="+", choices=["fusion", "kv", "kv_attn", "gptq"], default=["fusion", "kv", "gptq"])
     parser.add_argument("--bits", type=int, nargs="+", default=[3, 4])
     parser.add_argument("--gen-tokens", type=int, default=128)
     parser.add_argument("--runs", type=int, default=2)
@@ -366,6 +436,8 @@ def main() -> None:
         payload["fusion"] = run_fusion_bench(args.model, args.bits, device, args.gen_tokens, args.runs)
     if "kv" in args.modes:
         payload["kv"] = run_kv_bench(args.model, device)
+    if "kv_attn" in args.modes:
+        payload["kv_attn"] = run_kv_attn_bench(device)
     if "gptq" in args.modes:
         payload["gptq"] = run_gptq_sub2bit_bench(args.model, device, args.n_calib, args.n_eval)
 

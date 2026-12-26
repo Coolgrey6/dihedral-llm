@@ -13,6 +13,7 @@ from .e8p_codec import (
 )
 from .e8_fused import FusedPackedE8Group, fuse_packed_transformer_projections
 from .e8_kv_packed import PackedE8KVCache
+from .e8_kv_triton import packed_e8p_kv_attention, packed_e8p_pv_out, packed_e8p_qk_scores
 from .e8p_gptq import (
     calibrate_and_pack_model_e8p_gptq,
     compute_gptq_cholesky,
@@ -128,6 +129,9 @@ __all__ = [
     "pack_linear_e8p_gptq",
     "pack_linear_e8s_gptq",
     "pack_model_linear_weights",
+    "packed_e8p_kv_attention",
+    "packed_e8p_pv_out",
+    "packed_e8p_qk_scores",
     "quantize_e8_ball",
     "quantize_linear_weights",
     "quantize_scalar_rtn",

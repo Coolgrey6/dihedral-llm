@@ -1,11 +1,14 @@
-"""Live 3-Column ZeroGPU Arena: Llama-3.1-8B-Instruct FP16 vs. 3-bit E8P vs. 4-bit E8P.
+"""Live 3-Column ZeroGPU Arena (Pass 5): Llama-3.1-8B-Instruct FP16 vs. 3-bit E8P vs. 4-bit E8P.
 
 Architecture (ZeroGPU-safe):
   - Zero `torch.cuda.*` calls at import time.
   - Loads ONE FP16 skeleton (embeddings, norms, lm_head) + extracts its 224 FP16 linear layers on CPU.
-  - Downloads pre-packed `e8p_3b` (~2.8 GB) and `e8p_4b` (~3.6 GB) bundles once from `PACKED_REPO_ID`.
-  - Inside `@spaces.GPU`, swaps each layer set onto `cuda:0` in isolation, generates with real
-    fused Triton CUDA `E8P` kernels, measures live VRAM & tok/s, and returns layers to CPU cleanly.
+  - Downloads pre-packed `e8p_3b_gptq` (preferred if present) / `e8p_3b` (~2.7 GB) and `e8p_4b` (~3.5 GB)
+    bundles once from `PACKED_REPO_ID`.
+  - Automatically applies Pass 5 Pillar 1 zero-copy QKV + Gate/Up fusion when sibling seeds match
+    (-42.9% Triton launches & RHT transforms per decode token).
+  - Supports optional Pass 5 Pillar 2 real bit-packed `PackedE8KVCache` (2-bit or 3-bit E8P KIVI)
+    on the compressed columns, reporting live KV memory compression alongside weight VRAM & tok/s.
 """
 
 from __future__ import annotations
@@ -13,7 +16,7 @@ from __future__ import annotations
 import gc
 import os
 import time
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 
@@ -34,6 +37,12 @@ PACKED_REPO_ID = os.environ.get(
 )
 HF_TOKEN = os.environ.get("HF_TOKEN") or None
 
+KV_MODES = {
+    "FP16 DynamicCache": 16,
+    "2-bit PackedE8KVCache (real uint16)": 2,
+    "3-bit PackedE8KVCache (real uint16+uint8)": 3,
+}
+
 EXAMPLE_PROMPTS = [
     [
         "A baker makes 12 trays of 8 muffins and sells 45 in the morning. "
@@ -49,9 +58,7 @@ EXAMPLE_PROMPTS = [
         "Explain why optimal sphere packing in 8 dimensions reduces rounding error in neural networks."
     ],
     [
-        "You have three opaque boxes labeled 'Apples', 'Oranges', and 'Mixed'. Every single label "
-        "is wrong. You may draw just one fruit from one box. Which box do you pick from, and how "
-        "do you relabel all three boxes?"
+        "What is the square root of pi? Show its decimal approximation and briefly explain why it is irrational."
     ],
 ]
 
@@ -65,6 +72,24 @@ def _format_chat(tokenizer, prompt: str) -> str:
     return prompt
 
 
+def _prepare_maybe_fused_layers(
+    model,
+    raw_layers: Dict[str, torch.nn.Module],
+    target_names: list[str],
+) -> Tuple[Dict[str, torch.nn.Module], Dict[str, float]]:
+    """Install packed layers on CPU, fuse sibling QKV/MLP when seeds match, and extract swappable map."""
+    from dihedral_llm.quant import (
+        extract_submodules,
+        fuse_packed_transformer_projections,
+        install_submodules,
+    )
+
+    install_submodules(model, raw_layers, target_device=torch.device("cpu"))
+    fstats = fuse_packed_transformer_projections(model)
+    swappable = extract_submodules(model, target_names)
+    return swappable, fstats
+
+
 def _run_mode(
     model,
     tokenizer,
@@ -73,9 +98,10 @@ def _run_mode(
     max_tokens: int,
     temperature: float,
     device: torch.device,
-) -> Tuple[str, float, float, float]:
-    """Install `layer_map` on `device`, generate once, return (text, vram_mb, tok_s, elapsed_s)."""
-    from dihedral_llm.quant import install_submodules
+    kv_bits: int = 16,
+) -> Tuple[str, float, float, float, Optional[float]]:
+    """Install `layer_map` on `device`, generate once, return (text, vram_mb, tok_s, elapsed_s, kv_ratio)."""
+    from dihedral_llm.quant import PackedE8KVCache, install_submodules
 
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -101,6 +127,12 @@ def _run_mode(
     if temperature > 0.05:
         gen_kwargs["temperature"] = float(temperature)
 
+    kv_cache = None
+    if kv_bits in (2, 3):
+        kv_cache = PackedE8KVCache(bits=kv_bits, k_group_size=32, sink_tokens=4, center=True)
+        gen_kwargs["past_key_values"] = kv_cache
+        gen_kwargs["use_cache"] = True
+
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     t0 = time.perf_counter()
@@ -110,6 +142,7 @@ def _run_mode(
         torch.cuda.synchronize(device)
     elapsed_s = time.perf_counter() - t0
 
+    kv_ratio = kv_cache.compression_ratio() if kv_cache is not None else None
     gen_ids = out[0, inputs["input_ids"].shape[1] :]
     n_new = int(gen_ids.shape[0])
     tok_s = n_new / max(elapsed_s, 1e-6)
@@ -121,7 +154,7 @@ def _run_mode(
         mod.to(cpu)
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    return text, vram_mb, tok_s, elapsed_s
+    return text, vram_mb, tok_s, elapsed_s, kv_ratio
 
 
 if os.environ.get("DIHEDRAL_LLAMA_ARENA_NO_LOAD") != "1":
@@ -150,33 +183,49 @@ if os.environ.get("DIHEDRAL_LLAMA_ARENA_NO_LOAD") != "1":
     print(f"Downloading pre-packed E8P layers from {PACKED_REPO_ID}...", flush=True)
     bundle_dir = snapshot_download(
         repo_id=PACKED_REPO_ID,
-        allow_patterns=["e8p_3b/*", "e8p_4b/*"],
+        allow_patterns=["e8p_3b_gptq/*", "e8p_3b/*", "e8p_4b/*"],
         token=HF_TOKEN,
     )
-    e8_3b_layers, _ = load_packed_e8_layers(os.path.join(bundle_dir, "e8p_3b"), device="cpu")
-    e8_4b_layers, _ = load_packed_e8_layers(os.path.join(bundle_dir, "e8p_4b"), device="cpu")
-    target_names = sorted(e8_3b_layers.keys())
+    gptq_3b_dir = os.path.join(bundle_dir, "e8p_3b_gptq")
+    using_gptq_3b = os.path.isdir(gptq_3b_dir) and any(
+        fn.endswith(".safetensors") or fn.endswith(".pt") for fn in os.listdir(gptq_3b_dir)
+    )
+    dir_3b = gptq_3b_dir if using_gptq_3b else os.path.join(bundle_dir, "e8p_3b")
+    label_3b = "3-bit GPTQ-E8P" if using_gptq_3b else "3-bit E8P (RTN)"
+
+    raw_3b, _ = load_packed_e8_layers(dir_3b, device="cpu")
+    raw_4b, _ = load_packed_e8_layers(os.path.join(bundle_dir, "e8p_4b"), device="cpu")
+    target_names = sorted(raw_3b.keys())
     fp16_layers = extract_submodules(model, target_names)
-    print(f"Ready: {len(target_names)} swappable linear layers loaded on CPU.", flush=True)
+
+    e8_3b_layers, f3_stats = _prepare_maybe_fused_layers(model, raw_3b, target_names)
+    e8_4b_layers, f4_stats = _prepare_maybe_fused_layers(model, raw_4b, target_names)
+    install_submodules(model, fp16_layers, target_device=torch.device("cpu"))
+    print(
+        f"Ready: {len(target_names)} layers | 3b={label_3b} (fused={int(f3_stats['n_qkv_groups_fused'] + f3_stats['n_mlp_groups_fused'])} groups) | "
+        f"4b (fused={int(f4_stats['n_qkv_groups_fused'] + f4_stats['n_mlp_groups_fused'])} groups)",
+        flush=True,
+    )
 
     @spaces.GPU(duration=90)
-    def compare_llama(prompt: str, max_tokens: int, temperature: float):
+    def compare_llama(prompt: str, max_tokens: int, temperature: float, kv_mode: str):
         if not prompt or not prompt.strip():
             return "", "", "", "Enter a prompt above to compare all three formats."
 
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         gpu_label = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
         prompt_str = _format_chat(tokenizer, prompt.strip())
+        kv_bits = KV_MODES.get(kv_mode, 16)
 
         try:
-            fp_txt, fp_mb, fp_tps, fp_s = _run_mode(
-                model, tokenizer, fp16_layers, prompt_str, max_tokens, temperature, device
+            fp_txt, fp_mb, fp_tps, fp_s, _ = _run_mode(
+                model, tokenizer, fp16_layers, prompt_str, max_tokens, temperature, device, kv_bits=16
             )
-            e3_txt, e3_mb, e3_tps, e3_s = _run_mode(
-                model, tokenizer, e8_3b_layers, prompt_str, max_tokens, temperature, device
+            e3_txt, e3_mb, e3_tps, e3_s, kv3_r = _run_mode(
+                model, tokenizer, e8_3b_layers, prompt_str, max_tokens, temperature, device, kv_bits=kv_bits
             )
-            e4_txt, e4_mb, e4_tps, e4_s = _run_mode(
-                model, tokenizer, e8_4b_layers, prompt_str, max_tokens, temperature, device
+            e4_txt, e4_mb, e4_tps, e4_s, kv4_r = _run_mode(
+                model, tokenizer, e8_4b_layers, prompt_str, max_tokens, temperature, device, kv_bits=kv_bits
             )
         finally:
             model.to("cpu")
@@ -187,28 +236,34 @@ if os.environ.get("DIHEDRAL_LLAMA_ARENA_NO_LOAD") != "1":
 
         r3 = fp_mb / max(e3_mb, 1.0)
         r4 = fp_mb / max(e4_mb, 1.0)
+        kv3_s = f"{kv3_r:.2f}×" if kv3_r is not None else "1.00× (FP16)"
+        kv4_s = f"{kv4_r:.2f}×" if kv4_r is not None else "1.00× (FP16)"
+        fused_note = (
+            f"Fused QKV+MLP active ({f3_stats['launch_reduction_pct']:.1f}% fewer launches)"
+            if f3_stats["launch_reduction_pct"] > 0
+            else "Unfused pre-Pass-5 checkpoint"
+        )
         telemetry = (
-            f"**Live Telemetry ({gpu_label})**\n"
-            f"| Format | Live Alloc VRAM | Ratio | Speed | Latency |\n"
-            f"|---|---:|---:|---:|---:|\n"
-            f"| FP16 | {fp_mb:,.1f} MB | 1.00× | {fp_tps:.1f} tok/s | {fp_s:.2f}s |\n"
-            f"| **3-bit E8P** | **{e3_mb:,.1f} MB** | **{r3:.2f}× smaller** | {e3_tps:.1f} tok/s | {e3_s:.2f}s |\n"
-            f"| **4-bit E8P** | **{e4_mb:,.1f} MB** | **{r4:.2f}× smaller** | {e4_tps:.1f} tok/s | {e4_s:.2f}s |\n\n"
-            f"*Reference dedicated 2× T4 NVML receipts (commit `540c781`/`2ac83fb`):* "
+            f"**Live Telemetry ({gpu_label} · {fused_note})**\n"
+            f"| Format | Live Alloc VRAM | Weight Ratio | KV Cache Ratio | Speed | Latency |\n"
+            f"|---|---:|---:|---:|---:|---:|\n"
+            f"| FP16 | {fp_mb:,.1f} MB | 1.00× | 1.00× (FP16) | {fp_tps:.1f} tok/s | {fp_s:.2f}s |\n"
+            f"| **{label_3b}** | **{e3_mb:,.1f} MB** | **{r3:.2f}× smaller** | {kv3_s} | {e3_tps:.1f} tok/s | {e3_s:.2f}s |\n"
+            f"| **4-bit E8P** | **{e4_mb:,.1f} MB** | **{r4:.2f}× smaller** | {kv4_s} | {e4_tps:.1f} tok/s | {e4_s:.2f}s |\n\n"
+            f"*Reference dedicated 2× Tesla T4 NVML receipts:* "
             f"FP16 `2× T4, 15.32 GB, 8.374 J/tok, 9.072 PPL` · "
-            f"3-bit E8P `1× T4, 4.78 GB, 7.303 J/tok (−12.8%), 11.416 PPL (−47.9%)` · "
-            f"4-bit E8P `1× T4, 5.59 GB, 7.693 J/tok (−8.1%), 9.473 PPL (−43.5%)`."
+            f"3-bit GPTQ-E8P `1× T4, 4.76 GB, 7.31–7.41 J/tok (−12.8%), 9.890 PPL (−81.8% excess PPL vs rot_scalar)` · "
+            f"4-bit E8P `1× T4, 5.59 GB, 7.693 J/tok (−8.1%), 9.473 PPL (−43.5%)` · "
+            f"Pass 5 `down_proj` (`4096×14336`) Triton kernel: `0.368 ms` (`1.23×` faster than FP16 cuBLAS)."
         )
         return fp_txt, e3_txt, e4_txt, telemetry
 
-    with gr.Blocks(title="Dihedral-E8 Llama-3.1-8B Live Arena", theme=gr.themes.Soft()) as demo:
+    with gr.Blocks(title="Dihedral-E8 Llama-3.1-8B Live Arena (Pass 5)", theme=gr.themes.Soft()) as demo:
         gr.Markdown(
-            "## Dihedral-E₈ `Llama-3.1-8B-Instruct` Live 3-Column Arena\n"
-            "Real bit-packed 2 KiB L1-resident **`E8P` Triton CUDA kernels** running side-by-side against **FP16** "
-            "on Hugging Face ZeroGPU. Zero calibration data, zero training.\n\n"
-            "> *Honest note:* Zero-calibration 4-bit `E8P` matches FP16 fluency across 6/6 tested prompts; "
-            "zero-calibration 3-bit `E8P` can occasionally trigger Llama-3.1 chat-template false refusals on certain "
-            "prompts (pointing to Hessian calibration `GPTQ/AWQ + E₈` as next for 3-bit chat). **Built with Meta Llama 3.1.**"
+            "## Dihedral-E₈ `Llama-3.1-8B-Instruct` Live 3-Column Arena (Pass 5)\n"
+            "Real bit-packed 2 KiB L1-resident **`E8P` Triton CUDA kernels** + optional real bit-packed "
+            "**`PackedE8KVCache`** running side-by-side against **FP16** on Hugging Face ZeroGPU. "
+            "**Built with Meta Llama 3.1.**"
         )
         prompt_box = gr.Textbox(
             label="Prompt",
@@ -218,22 +273,27 @@ if os.environ.get("DIHEDRAL_LLAMA_ARENA_NO_LOAD") != "1":
         with gr.Row():
             max_tok = gr.Slider(32, 256, value=160, step=16, label="Max new tokens")
             temp = gr.Slider(0.0, 0.8, value=0.0, step=0.05, label="Temperature (0 = greedy)")
+            kv_drop = gr.Dropdown(
+                choices=list(KV_MODES.keys()),
+                value="FP16 DynamicCache",
+                label="KV-Cache for E8P columns",
+            )
             run_btn = gr.Button("Compare FP16 vs 3-bit vs 4-bit E8P", variant="primary")
-        telemetry_md = gr.Markdown("Click a starter example or enter a prompt to see live VRAM and `tok/s`.")
+        telemetry_md = gr.Markdown("Click a starter example or enter a prompt to see live VRAM, KV ratio, and `tok/s`.")
         with gr.Row():
             fp_out = gr.Textbox(label="FP16 Baseline (15.3 GB on T4)", lines=13)
-            e3_out = gr.Textbox(label="3-bit E8P (4.8 GB on T4 · −12.8% J/tok)", lines=13)
+            e3_out = gr.Textbox(label=f"{label_3b} (4.8 GB on T4 · −12.8% J/tok)", lines=13)
             e4_out = gr.Textbox(label="4-bit E8P (5.6 GB on T4 · −8.1% J/tok)", lines=13)
         gr.Examples(examples=EXAMPLE_PROMPTS, inputs=[prompt_box])
 
         run_btn.click(
             compare_llama,
-            inputs=[prompt_box, max_tok, temp],
+            inputs=[prompt_box, max_tok, temp, kv_drop],
             outputs=[fp_out, e3_out, e4_out, telemetry_md],
         )
         prompt_box.submit(
             compare_llama,
-            inputs=[prompt_box, max_tok, temp],
+            inputs=[prompt_box, max_tok, temp, kv_drop],
             outputs=[fp_out, e3_out, e4_out, telemetry_md],
         )
 

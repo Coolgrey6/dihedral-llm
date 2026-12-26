@@ -17,6 +17,7 @@ from dihedral_llm.quant import (
     fuse_packed_transformer_projections,
     pack_e8s_gptq_weight,
     pack_model_linear_weights,
+    packed_e8p_kv_attention,
     quantize_weight_gptq_control,
     unpack_e8s_weight,
 )
@@ -176,3 +177,33 @@ def test_pillar3_end_to_end_gptq_e8p_fused_and_e8s_model():
     with torch.no_grad():
         out_s = m_e8s(input_ids=calib[0]).logits
     assert torch.isfinite(out_s).all()
+
+
+@pytest.mark.parametrize("bits", [2, 3])
+@pytest.mark.parametrize("gqa_group", [1, 4])
+@pytest.mark.parametrize("center", [True, False])
+def test_pillar2b_fused_zero_materialization_kv_attention_parity(bits, gqa_group, center):
+    """Fused factored-RHT Q@K_packed^T + probs@V_packed must match reference FP16 SDPA on decoded KV."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(17 + bits + gqa_group)
+    bsz, h_kv, head_dim = 2, 4, 128
+    h_q = h_kv * gqa_group
+
+    cache = PackedE8KVCache(bits=bits, k_group_size=32, sink_tokens=4, center=center, seed=42)
+    # Prefill 4 sinks + 3 full K blocks (96) + 11 residual tokens = 111 tokens
+    k_in = torch.randn(bsz, h_kv, 111, head_dim, device=device, dtype=torch.float16)
+    v_in = torch.randn(bsz, h_kv, 111, head_dim, device=device, dtype=torch.float16)
+    k_dec, v_dec = cache.update(k_in, v_in, layer_idx=0)
+
+    q = torch.randn(bsz, h_q, 1, head_dim, device=device, dtype=torch.float16)
+    out_fused = packed_e8p_kv_attention(q, cache, layer_idx=0)
+
+    # Exact reference: expand KV for GQA and run standard FP32 scaled dot-product attention
+    k_ref = k_dec.repeat_interleave(gqa_group, dim=1).float()
+    v_ref = v_dec.repeat_interleave(gqa_group, dim=1).float()
+    logits_ref = torch.matmul(q.float(), k_ref.transpose(-1, -2)) / (head_dim ** 0.5)
+    probs_ref = torch.softmax(logits_ref, dim=-1)
+    out_ref = torch.matmul(probs_ref, v_ref).to(q.dtype)
+
+    max_err = (out_fused.float() - out_ref.float()).abs().max().item()
+    assert max_err < 3e-3, f"Fused KV attention mismatch (bits={bits}, gqa={gqa_group}, center={center}): max_err={max_err}"

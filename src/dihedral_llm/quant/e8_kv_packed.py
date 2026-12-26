@@ -114,11 +114,11 @@ class _PackedKVLayerState:
         # Streaming FP16 key residual buffer (< k_group_size tokens)
         self.k_res: Optional[torch.Tensor] = None
 
-        # Packed Keys: list of blocks of shape (B, H, D, k_group_size // 8) uint16
-        self.k_codes: List[torch.Tensor] = []
-        self.k_aux: List[torch.Tensor] = []
-        self.k_scales: List[torch.Tensor] = []
-        self.k_means: List[torch.Tensor] = []
+        # Packed Keys in unit-stride-D coalesced layout: (B, H, n_blocks, k_group_size // 8, D) uint16
+        self.k_codes_t: Optional[torch.Tensor] = None
+        self.k_aux_t: Optional[torch.Tensor] = None
+        self.k_scales: Optional[torch.Tensor] = None   # (B, H, n_blocks, D) fp16
+        self.k_means: Optional[torch.Tensor] = None    # (B, H, n_blocks, D) fp16
         self.k_packed_tokens: int = 0
 
         # Packed Values: concatenated along token dim T: (B, H, T_packed, D // 8) uint16
@@ -151,10 +151,10 @@ class _PackedKVLayerState:
         self.k_sink = None
         self.v_sink = None
         self.k_res = None
-        self.k_codes.clear()
-        self.k_aux.clear()
-        self.k_scales.clear()
-        self.k_means.clear()
+        self.k_codes_t = None
+        self.k_aux_t = None
+        self.k_scales = None
+        self.k_means = None
         self.k_packed_tokens = 0
         self.v_codes = None
         self.v_aux = None
@@ -163,11 +163,20 @@ class _PackedKVLayerState:
 
     def memory_bytes(self) -> int:
         total = 0
-        for t in (self.k_sink, self.v_sink, self.k_res, self.v_codes, self.v_aux, self.v_scales, self.v_means):
+        for t in (
+            self.k_sink,
+            self.v_sink,
+            self.k_res,
+            self.k_codes_t,
+            self.k_aux_t,
+            self.k_scales,
+            self.k_means,
+            self.v_codes,
+            self.v_aux,
+            self.v_scales,
+            self.v_means,
+        ):
             if t is not None:
-                total += t.numel() * t.element_size()
-        for lst in (self.k_codes, self.k_aux, self.k_scales, self.k_means):
-            for t in lst:
                 total += t.numel() * t.element_size()
         return total
 
@@ -246,21 +255,32 @@ class PackedE8KVCache(_HFCacheBase):
             return 1.0
         return self.fp16_equivalent_bytes() / float(alloc)
 
+    def get_contiguous_packed_keys(
+        self, layer_idx: int
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """O(1) zero-copy view of coalesced packed keys (B, H_kv, n_blocks, G//8, D) for fused attention."""
+        if layer_idx >= len(self.layers):
+            return None, None, None, None
+        st = self.layers[layer_idx]
+        return st.k_codes_t, st.k_aux_t, st.k_scales, st.k_means
+
     def _decode_keys(self, st: _PackedKVLayerState, layer_idx: int) -> torch.Tensor:
         parts: List[torch.Tensor] = []
         if st.k_sink is not None:
             parts.append(st.k_sink.to(st.dtype))
-        k_seed = self.seed + 2 * layer_idx
-        for i in range(len(st.k_codes)):
-            c_u16 = st.k_codes[i]
-            aux = st.k_aux[i] if self.bits == 3 else None
-            sc = st.k_scales[i]
-            mn = st.k_means[i] if self.center else None
-            # Decodes (B, H, D, k_group_size) -> transpose back to (B, H, k_group_size, D)
+        if st.k_codes_t is not None:
+            assert st.k_scales is not None
+            k_seed = self.seed + 2 * layer_idx
+            # k_codes_t: (B, H, n_blocks, G//8, D) -> transpose last 2 to (B, H, n_blocks, D, G//8)
+            c_u16 = st.k_codes_t.transpose(-1, -2).contiguous()
+            aux = st.k_aux_t.transpose(-1, -2).contiguous() if (self.bits == 3 and st.k_aux_t is not None) else None
+            # Decodes (B, H, n_blocks, D, G) -> permute to (B, H, n_blocks, G, D) -> (B, H, n_blocks*G, D)
             blk_t = _unpack_e8p_group_block(
-                c_u16, aux, sc, mn, self.bits, self.k_group_size, k_seed, st.dtype
+                c_u16, aux, st.k_scales, st.k_means if self.center else None,
+                self.bits, self.k_group_size, k_seed, st.dtype,
             )
-            parts.append(blk_t.transpose(-1, -2).contiguous())
+            bsz, h_kv, n_blks, head_dim, g_sz = blk_t.shape
+            parts.append(blk_t.permute(0, 1, 2, 4, 3).reshape(bsz, h_kv, n_blks * g_sz, head_dim))
         if st.k_res is not None:
             parts.append(st.k_res.to(st.dtype))
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=-2)
@@ -317,21 +337,26 @@ class PackedE8KVCache(_HFCacheBase):
             k_tail_fp16 = k_tail.to(torch.float16)
             res = k_tail_fp16 if st.k_res is None else torch.cat([st.k_res, k_tail_fp16], dim=-2)
             k_seed = self.seed + 2 * layer_idx
-            while res.shape[-2] >= self.k_group_size:
-                blk = res[:, :, : self.k_group_size, :]
-                res = res[:, :, self.k_group_size :, :]
-                # Transpose (B, H, k_group_size, D) -> (B, H, D, k_group_size)
-                blk_t = blk.transpose(-1, -2).contiguous()
+            n_full = res.shape[-2] // self.k_group_size
+            if n_full > 0:
+                t_pack = n_full * self.k_group_size
+                full_blks = res[:, :, :t_pack, :].reshape(bsz, n_heads, n_full, self.k_group_size, head_dim)
+                res = res[:, :, t_pack:, :]
+                # (B, H, n_full, G, D) -> (B, H, n_full, D, G) for per-channel packing across time
+                blks_t = full_blks.transpose(-1, -2).contiguous()
                 c1, aux, inv_sc, mn = _pack_e8p_group_block(
-                    blk_t, self.bits, self.k_group_size, k_seed, center=self.center
+                    blks_t, self.bits, self.k_group_size, k_seed, center=self.center
                 )
-                st.k_codes.append(c1)
+                # Store unit-stride along D: (B, H, n_full, G//8, D) for coalesced fused Triton Q@K^T!
+                c1_d = c1.transpose(-1, -2).contiguous()
+                st.k_codes_t = c1_d if st.k_codes_t is None else torch.cat([st.k_codes_t, c1_d], dim=2)
                 if aux is not None:
-                    st.k_aux.append(aux)
-                st.k_scales.append(inv_sc)
+                    aux_d = aux.transpose(-1, -2).contiguous()
+                    st.k_aux_t = aux_d if st.k_aux_t is None else torch.cat([st.k_aux_t, aux_d], dim=2)
+                st.k_scales = inv_sc if st.k_scales is None else torch.cat([st.k_scales, inv_sc], dim=2)
                 if mn is not None:
-                    st.k_means.append(mn)
-                st.k_packed_tokens += self.k_group_size
+                    st.k_means = mn if st.k_means is None else torch.cat([st.k_means, mn], dim=2)
+                st.k_packed_tokens += t_pack
             st.k_res = res.contiguous() if res.shape[-2] > 0 else None
 
         # 3) Values: immediately bit-pack per-token along head_dim into real uint16 (+ uint8 for 3-bit)
