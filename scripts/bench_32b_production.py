@@ -1,28 +1,25 @@
 #!/usr/bin/env python3
-"""Turnkey 32B / Production A100 / H100 / L40S Benchmark, GPTQ Packing & HF Upload Suite.
+"""Turnkey 70B / 32B Production A100 / H100 / L40S Benchmark, GPTQ Packing & HF Upload Suite.
 
-Designed for a single 1× 80 GB A100 / H100 (or 48 GB L40S for compressed-only) cloud pod
-so every GPU minute counts:
-  1. Single-layer & batched (M=1,4,8,16,32,64) Triton E8P vs cuBLAS FP16 on exact 32B shapes
-     (5120x5120, 7168x5120 fused QKV, 27648x5120, 55296x5120 fused Gate+Up, 5120x27648 down_proj).
-  2. Fused zero-materialization Triton KV attention vs FP16 SDPA at 1K, 4K, 8K, 16K, 32K
-     on exact 32B GQA shape (H_q=40, H_kv=8, D=128).
-  3. End-to-end 32B Model Receipts (FP16 when VRAM >= 72 GB vs Fused Block-8 GPTQ-E8P at
-     4-bit, 3-bit, and 2-bit):
-       - Allocated & Peak VRAM (65.5 GB -> ~19.7 / 15.8 / 11.9 GB)
-       - Held-out WikiText-2 PPL (32 x 512)
-       - Batched throughput (B = 1, 4, 8) + NVML Power (W), J/token, Wh/1K tok
-       - Verbatim coding & reasoning prompt outputs
-       - Real PackedE8KVCache 8K & 32K VRAM receipts
-       - Optional HF upload of fused-compatible pre-packed e8p_{b}b_gptq/ bundles!
+Supports BOTH:
+  - 70B Flagship (`meta-llama/Llama-3.3-70B-Instruct`):
+      * On 2× 80 GB A100/H100: runs FP16 (`~141 GB`) via `device_map="auto"` across 2 GPUs,
+        then compresses to 4-bit (~40.6 GB), 3-bit (~32.0 GB), and/or 2-bit (~23.5 GB) Fused
+        Block-8 GPTQ-E8P on ONE SINGLE GPU (`2× -> 1× A100/H100` measured NVML Watts & J/tok!).
+      * On 1× 80 GB A100/H100 or 1× 48 GB L40S: pass `--skip-fp16` to run compressed 1-GPU receipts.
+  - 32B Flagship (`Qwen/Qwen2.5-Coder-32B-Instruct`, `DeepSeek-R1-Distill-Qwen-32B`):
+      * Runs FP16 (`~65.5 GB`) + 4b/3b/2b side-by-side on a single 1× 80 GB A100/H100.
 
-Usage on RunPod / Lambda / Vast.ai (1x 80GB A100 or H100):
+Automatically reads exact linear & GQA dimensions from `AutoConfig.from_pretrained(model)`
+and saves incremental JSON receipts after every stage.
+
+Usage (2× 80 GB A100/H100 for Llama-3.3-70B-Instruct 2× -> 1× NVML receipts):
   PYTHONUNBUFFERED=1 python3 scripts/bench_32b_production.py \
-    --model Qwen/Qwen2.5-Coder-32B-Instruct \
-    --bits 4 3 2 --n-calib 64 --n-eval 32 \
+    --model meta-llama/Llama-3.3-70B-Instruct \
+    --bits 4 3 --n-calib 64 --n-eval 32 \
     --batch-sizes 1 4 8 --gen-tokens 128 \
-    --save-dir /workspace/e8p_packed_qwen32b \
-    --out /workspace/pass6_qwen32b_a100.json
+    --save-dir /workspace/e8p_packed_llama70b \
+    --out /workspace/pass6_llama70b_a100.json
 """
 
 from __future__ import annotations
@@ -39,7 +36,7 @@ from typing import Any, Dict, List, Sequence
 
 import torch
 from datasets import load_dataset
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 _SRC_DIR = str(Path(__file__).resolve().parent.parent / "src")
@@ -107,23 +104,29 @@ def _eval_ppl(model, chunks: Sequence[torch.Tensor], device: torch.device) -> fl
     return math.exp(min(tot_nll / max(tot_tok, 1), 30.0))
 
 
-def run_32b_layer_microbench(
+def run_layer_microbench(
     device: torch.device,
+    hidden_size: int,
+    intermediate_size: int,
+    n_heads: int,
+    n_kv_heads: int,
     bits_list: Sequence[int] = (2, 3, 4),
     batch_sizes: Sequence[int] = (1, 4, 8, 16, 32, 64),
     iters: int = 40,
 ) -> List[Dict[str, Any]]:
-    """Benchmark exact 32B Qwen2.5/DeepSeek linear shapes across M=1..64 on A100/H100/L40S."""
+    """Benchmark exact target model linear shapes across M=1..64 on A100/H100/L40S."""
+    head_dim = hidden_size // n_heads
+    qkv_out = hidden_size + 2 * (n_kv_heads * head_dim)
     shapes = [
-        ("o_proj", 5120, 5120),
-        ("qkv_fused", 7168, 5120),
-        ("gate_or_up", 27648, 5120),
-        ("gate_up_fused", 55296, 5120),
-        ("down_proj", 5120, 27648),
+        ("o_proj", hidden_size, hidden_size),
+        ("qkv_fused", qkv_out, hidden_size),
+        ("gate_or_up", intermediate_size, hidden_size),
+        ("gate_up_fused", 2 * intermediate_size, hidden_size),
+        ("down_proj", hidden_size, intermediate_size),
     ]
     rows: List[Dict[str, Any]] = []
     for m_bsz in batch_sizes:
-        print(f"\n## 32B Single-Layer Decode Benchmark (M={m_bsz}, device={torch.cuda.get_device_name(0) if device.type == 'cuda' else 'cpu'})")
+        print(f"\n## Single-Layer Decode Benchmark (M={m_bsz}, device={torch.cuda.get_device_name(0) if device.type == 'cuda' else 'cpu'})")
         print("| Layer | Shape (N×K) | M | Format | Weight MB | Ratio | Latency ms | Eff. BW (GB/s) | Speedup |")
         print("|---|---|---:|---|---:|---:|---:|---:|---:|")
         for lname, n, k in shapes:
@@ -194,12 +197,13 @@ def _measure_end_to_end(
     batch_sizes: Sequence[int],
     gen_tokens: int,
 ) -> Dict[str, Any]:
+    inp_dev = next(model.parameters()).device
     active_gpus = _active_cuda_indices(model) if device.type == "cuda" else ()
     alloc_mb = sum(torch.cuda.memory_allocated(i) for i in active_gpus) / 1048576.0 if device.type == "cuda" else 0.0
     peak_mb = sum(torch.cuda.max_memory_allocated(i) for i in active_gpus) / 1048576.0 if device.type == "cuda" else 0.0
 
     t_ppl = time.perf_counter()
-    ppl = _eval_ppl(model, eval_chunks, device)
+    ppl = _eval_ppl(model, eval_chunks, inp_dev)
     ppl_s = time.perf_counter() - t_ppl
 
     # Batched throughput & NVML power across B = 1, 4, 8...
@@ -208,7 +212,7 @@ def _measure_end_to_end(
     batch_metrics: List[Dict[str, Any]] = []
 
     for bsz in batch_sizes:
-        enc = tok([base_prompt] * bsz, return_tensors="pt", padding=True).to(device)
+        enc = tok([base_prompt] * bsz, return_tensors="pt", padding=True).to(inp_dev)
         # Warmup
         _ = model.generate(**enc, max_new_tokens=12, do_sample=False, pad_token_id=tok.eos_token_id)
         _sync(device)
@@ -232,10 +236,10 @@ def _measure_end_to_end(
         j_tok = (avg_w / tok_s) if avg_w is not None else None
         wh_1k = (j_tok * 1000.0 / 3600.0) if j_tok is not None else None
         print(
-            f"| {label} | B={bsz} | {alloc_mb/1024.0:.2f} GB | {ppl:.3f} | {tok_s:.2f} tok/s | "
+            f"| {label} | {len(active_gpus)} GPU | B={bsz} | {alloc_mb/1024.0:.2f} GB | {ppl:.3f} | {tok_s:.2f} tok/s | "
             f"{avg_w:.1f} W | {j_tok:.3f} J/tok | {wh_1k:.3f} Wh/1K |"
             if avg_w is not None and j_tok is not None and wh_1k is not None
-            else f"| {label} | B={bsz} | {alloc_mb/1024.0:.2f} GB | {ppl:.3f} | {tok_s:.2f} tok/s | n/a | n/a | n/a |",
+            else f"| {label} | 0 GPU | B={bsz} | {alloc_mb/1024.0:.2f} GB | {ppl:.3f} | {tok_s:.2f} tok/s | n/a | n/a | n/a |",
             flush=True,
         )
         batch_metrics.append({
@@ -251,7 +255,7 @@ def _measure_end_to_end(
     # Capture verbatim coding & math receipts
     samples: Dict[str, str] = {}
     for pid, ptxt in CODING_PROMPTS:
-        enc = tok(_format_chat(tok, ptxt), return_tensors="pt").to(device)
+        enc = tok(_format_chat(tok, ptxt), return_tensors="pt").to(inp_dev)
         out = model.generate(**enc, max_new_tokens=224, do_sample=False, pad_token_id=tok.eos_token_id)
         ans = tok.decode(out[0, enc["input_ids"].shape[1] :], skip_special_tokens=True).strip()
         samples[pid] = ans
@@ -270,35 +274,59 @@ def _measure_end_to_end(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Turnkey 32B Production A100/H100 Benchmark & GPTQ Packing Suite.")
-    parser.add_argument("--model", type=str, default="Qwen/Qwen2.5-Coder-32B-Instruct")
-    parser.add_argument("--bits", type=int, nargs="+", default=[4, 3, 2])
+    parser = argparse.ArgumentParser(description="Turnkey 70B / 32B Production A100/H100 Benchmark & GPTQ Packing Suite.")
+    parser.add_argument("--model", type=str, default="meta-llama/Llama-3.3-70B-Instruct")
+    parser.add_argument("--bits", type=int, nargs="+", default=[4, 3])
     parser.add_argument("--n-calib", type=int, default=64)
     parser.add_argument("--n-eval", type=int, default=32)
     parser.add_argument("--seq-len", type=int, default=512)
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 4, 8])
     parser.add_argument("--gen-tokens", type=int, default=128)
-    parser.add_argument("--skip-fp16", action="store_true", help="Skip FP16 end-to-end (e.g. on 48GB L40S)")
+    parser.add_argument("--skip-fp16", action="store_true", help="Skip FP16 end-to-end (e.g. when GPU VRAM < model FP16 size)")
     parser.add_argument("--skip-micro", action="store_true")
     parser.add_argument("--save-dir", type=str, default="", help="Optional dir to save pre-packed e8p_{b}b_gptq bundles")
     parser.add_argument("--upload-repo", type=str, default="", help="Optional HF repo ID to upload saved bundles")
     parser.add_argument("--public", action="store_true", default=False)
-    parser.add_argument("--out", type=str, default="/workspace/pass6_32b_production.json")
+    parser.add_argument("--out", type=str, default="/workspace/pass6_production.json")
     args = parser.parse_args()
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    total_vram_gb = (
+    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    per_gpu_vram_gb = (
         torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3) if torch.cuda.is_available() else 0.0
     )
+    total_vram_gb = per_gpu_vram_gb * max(n_gpus, 1)
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
     sm_count = torch.cuda.get_device_properties(0).multi_processor_count if torch.cuda.is_available() else 0
-    print(f"=== Pass 6 32B Production Suite | {args.model} | {gpu_name} ({total_vram_gb:.1f} GB, {sm_count} SMs, triton={triton_available()}) ===", flush=True)
+
+    cfg = AutoConfig.from_pretrained(args.model)
+    hidden_size = int(cfg.hidden_size)
+    intermediate_size = int(cfg.intermediate_size)
+    n_heads = int(cfg.num_attention_heads)
+    n_kv_heads = int(getattr(cfg, "num_key_value_heads", n_heads))
+    head_dim = hidden_size // n_heads
+    n_layers = int(cfg.num_hidden_layers)
+    # Estimate FP16 model size in GB cleanly to pick single-GPU vs device_map="auto" vs skip
+    est_fp16_gb = (
+        (n_layers * (2 * hidden_size * hidden_size + 2 * hidden_size * n_kv_heads * head_dim + 3 * hidden_size * intermediate_size)
+         + 2 * int(cfg.vocab_size) * hidden_size) * 2.0 / (1024.0 ** 3)
+    )
+
+    print(
+        f"=== Pass 6 Production Suite | {args.model} ({n_layers}L, H={hidden_size}, FFN={intermediate_size}, "
+        f"GQA={n_heads}/{n_kv_heads}, est_fp16={est_fp16_gb:.1f} GB) | "
+        f"{n_gpus}x {gpu_name} ({total_vram_gb:.1f} GB total, {sm_count} SMs/GPU, triton={triton_available()}) ===",
+        flush=True,
+    )
 
     payload: Dict[str, Any] = {
         "model": args.model,
         "gpu_name": gpu_name,
+        "gpu_count": n_gpus,
+        "per_gpu_vram_gb": round(per_gpu_vram_gb, 2),
         "total_vram_gb": round(total_vram_gb, 2),
         "sm_count": sm_count,
+        "est_fp16_gb": round(est_fp16_gb, 2),
         "triton_available": bool(triton_available()),
         "bits": list(args.bits),
     }
@@ -310,10 +338,12 @@ def main() -> None:
         out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
     if not args.skip_micro:
-        payload["layer_microbench"] = run_32b_layer_microbench(device, bits_list=sorted(args.bits))
+        payload["layer_microbench"] = run_layer_microbench(
+            device, hidden_size, intermediate_size, n_heads, n_kv_heads, bits_list=sorted(args.bits)
+        )
         _flush_json()
-        payload["kv_attn_32b_gqa"] = run_kv_attn_bench(
-            device, seq_lengths=(1024, 4096, 8192, 16384, 32768), h_q=40, h_kv=8, head_dim=128
+        payload["kv_attn_gqa"] = run_kv_attn_bench(
+            device, seq_lengths=(1024, 4096, 8192, 16384, 32768), h_q=n_heads, h_kv=n_kv_heads, head_dim=head_dim
         )
         _flush_json()
 
@@ -323,18 +353,23 @@ def main() -> None:
     calib_chunks = _load_wikitext_chunks(tok, "train", n_chunks=args.n_calib, seq_len=args.seq_len)
     eval_chunks = _load_wikitext_chunks(tok, "test", n_chunks=args.n_eval, seq_len=args.seq_len)
 
-    print(f"\n## End-to-End 32B Receipts ({args.model}, {gpu_name})")
-    print("| Variant | Batch | VRAM | WikiText-2 PPL | Throughput | Power | J/tok | Wh/1K |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|")
+    print(f"\n## End-to-End Receipts ({args.model}, {n_gpus}x {gpu_name})")
+    print("| Variant | GPUs | Batch | VRAM | WikiText-2 PPL | Throughput | Power | J/tok | Wh/1K |")
+    print("|---|---:|---|---:|---:|---:|---:|---:|---:|")
 
     e2e_rows: List[Dict[str, Any]] = []
     payload["end_to_end"] = e2e_rows
-    # 1) FP16 baseline (only when GPU >= 72 GB unless skipped)
-    if not args.skip_fp16 and total_vram_gb >= 72.0:
+    # 1) FP16 baseline (automatically spans 2x GPUs via device_map="auto" for 70B when needed!)
+    if not args.skip_fp16 and total_vram_gb >= (est_fp16_gb + 4.0):
         _clear_cuda()
-        model = AutoModelForCausalLM.from_pretrained(
-            args.model, dtype=torch.float16, low_cpu_mem_usage=True
-        ).to(device).eval()
+        if per_gpu_vram_gb >= (est_fp16_gb + 4.0):
+            model = AutoModelForCausalLM.from_pretrained(
+                args.model, dtype=torch.float16, low_cpu_mem_usage=True
+            ).to(device).eval()
+        else:
+            model = AutoModelForCausalLM.from_pretrained(
+                args.model, dtype=torch.float16, device_map="auto", low_cpu_mem_usage=True
+            ).eval()
         e2e_rows.append(
             _measure_end_to_end(model, tok, "fp16", device, eval_chunks, args.batch_sizes, args.gen_tokens)
         )
@@ -342,7 +377,10 @@ def main() -> None:
         del model
         _clear_cuda()
     elif not args.skip_fp16:
-        print(f"Skipping FP16 baseline (32B FP16 requires ~66 GB VRAM; detected {total_vram_gb:.1f} GB).", flush=True)
+        print(
+            f"Skipping FP16 baseline (model needs ~{est_fp16_gb:.1f} GB VRAM; detected {total_vram_gb:.1f} GB total).",
+            flush=True,
+        )
 
     # 2) Block-8 GPTQ-E8P (4-bit, 3-bit, 2-bit) -> save fuseable -> fuse QKV+MLP -> measure!
     for b in args.bits:
