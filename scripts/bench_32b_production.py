@@ -273,6 +273,91 @@ def _measure_end_to_end(
     }
 
 
+def _write_hf_model_card(
+    save_dir: Path,
+    base_model: str,
+    repo_id: str,
+    bits_list: Sequence[int],
+    e2e_rows: Sequence[Dict[str, Any]],
+    gpu_name: str,
+    donate_url: str,
+) -> None:
+    """Write a license-compliant Hugging Face model card (Llama-3.3/3.1 or Apache-2.0) and copy upstream LICENSE files."""
+    low = base_model.lower()
+    if "llama-3.3" in low:
+        lic, notice = "llama3.3", "**Built with Meta Llama 3.3.** Derivative weights remain subject to the Meta Llama 3.3 Community License."
+    elif "llama-3.1" in low or "llama-3.2" in low:
+        lic, notice = "llama3.1", "**Built with Meta Llama 3.1.** Derivative weights remain subject to the Meta Llama 3.1 Community License."
+    else:
+        lic, notice = "apache-2.0", f"Derived from [`{base_model}`](https://huggingface.co/{base_model}) under its upstream open license."
+
+    # Copy upstream LICENSE / USE_POLICY files from HF Hub when available (required by Meta Llama licenses)
+    try:
+        from huggingface_hub import hf_hub_download
+
+        for fn in ("LICENSE", "USE_POLICY.md", "USE_POLICY", "NOTICE"):
+            try:
+                src = hf_hub_download(repo_id=base_model, filename=fn)
+                (save_dir / fn).write_bytes(Path(src).read_bytes())
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    rows_md = []
+    for r in e2e_rows:
+        b1 = next((bm for bm in r.get("batch_metrics", []) if bm.get("batch_size") == 1), None)
+        tps = f"{b1['tok_s']:.2f}" if b1 else "—"
+        pwr = f"{b1['avg_power_w']:.1f} W" if (b1 and b1.get("avg_power_w")) else "—"
+        jtk = f"{b1['j_per_token']:.3f}" if (b1 and b1.get("j_per_token")) else "—"
+        rows_md.append(
+            f"| `{r['variant']}` | {r['n_gpus']} | {r['vram_alloc_mb']/1024.0:.2f} GB | {r['wikitext2_ppl']:.3f} | {tps} | {pwr} | {jtk} |"
+        )
+    table_block = (
+        "| Variant | GPUs | Alloc VRAM | WikiText-2 PPL | B=1 tok/s | Power | J/token |\n"
+        "|---|---:|---:|---:|---:|---:|---:|\n"
+        + "\n".join(rows_md)
+        if rows_md
+        else "_See benchmark JSON receipts._"
+    )
+    first_b = bits_list[0] if bits_list else 3
+    card = f"""---
+base_model: {base_model}
+license: {lic}
+tags:
+  - quantization
+  - e8-lattice
+  - gptq
+  - triton
+  - dihedral-e8
+---
+
+# Dihedral-E₈ Block-8 `GPTQ-E8P` Packed Weights for `{base_model}`
+
+Pre-packed 2 KiB L1-resident **`E8P`** bit-packed linear bundles (`bits={list(bits_list)}`, `group_size=64`, Block-8 Cholesky GPTQ calibrated with shared sibling seeds for zero-copy QKV + Gate/Up fusion) built with [`Coolgrey6/dihedral-llm`](https://github.com/Coolgrey6/dihedral-llm).
+
+## Measured Hardware Receipts ({gpu_name})
+
+{table_block}
+
+## Quickstart: Download & Serve (OpenAI-Compatible API)
+
+```bash
+pip install git+https://github.com/Coolgrey6/dihedral-llm.git huggingface_hub safetensors
+huggingface-cli download {repo_id or '<repo-id>'} --include "e8p_{first_b}b_gptq/*" --local-dir ./e8p_bundle
+python3 scripts/dihedral_serve.py \\
+  --model {base_model} --packed-dir ./e8p_bundle/e8p_{first_b}b_gptq --bits {first_b} --fuse --port 8000
+```
+
+## License, Attribution & Support
+
+- **Weights:** {notice}
+- **Code & Kernels:** Open-source under `AGPL-3.0-or-later` at [`Coolgrey6/dihedral-llm`](https://github.com/Coolgrey6/dihedral-llm). Commercial non-AGPL licenses & custom model/GPU benchmarking are available (`donniebugden75@gmail.com`).
+- **Support Open-Source GPU Benchmarks:** Downloads are free. If these compressed weights or Triton kernels save your team GPU spend or electricity, you can fund future cloud A100/H100 benchmarks & open releases here: {donate_url}
+"""
+    (save_dir / "README.md").write_text(card, encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Turnkey 70B / 32B Production A100/H100 Benchmark & GPTQ Packing Suite.")
     parser.add_argument("--model", type=str, default="meta-llama/Llama-3.3-70B-Instruct")
@@ -287,6 +372,7 @@ def main() -> None:
     parser.add_argument("--save-dir", type=str, default="", help="Optional dir to save pre-packed e8p_{b}b_gptq bundles")
     parser.add_argument("--upload-repo", type=str, default="", help="Optional HF repo ID to upload saved bundles")
     parser.add_argument("--public", action="store_true", default=False)
+    parser.add_argument("--donate-url", type=str, default="https://www.dihedralcore.com/llm/#support", help="Support/donation URL for the generated HF model card")
     parser.add_argument("--out", type=str, default="/workspace/pass6_production.json")
     args = parser.parse_args()
 
@@ -427,7 +513,19 @@ def main() -> None:
         del model
         _clear_cuda()
 
-    print(f"\nSaved complete 32B production receipts to {out_path}", flush=True)
+    print(f"\nSaved complete production receipts to {out_path}", flush=True)
+
+    if args.save_dir:
+        _write_hf_model_card(
+            Path(args.save_dir),
+            base_model=args.model,
+            repo_id=args.upload_repo,
+            bits_list=args.bits,
+            e2e_rows=e2e_rows,
+            gpu_name=gpu_name,
+            donate_url=args.donate_url,
+        )
+        print(f"Wrote license-compliant model card to {Path(args.save_dir) / 'README.md'}", flush=True)
 
     if args.upload_repo and args.save_dir:
         from huggingface_hub import HfApi
