@@ -485,15 +485,21 @@ def e8p_gemv_triton(
     if root_lut_packed is None:
         _, root_lut_packed, _ = get_e8_root_tables(x_rot.device)
 
-    # Single-launch SM-saturated tiling (no split-K reduction kernel on N=4096 -> cuts ~0.08 ms/layer!)
-    if n <= 4096:
-        block_n = 32
+    # Always use BLOCK_N=128 (exact 128-byte coalesced cache lines for uint8 aux_t & uint16 primary_t)
+    # whenever N >= 1024, and dynamically scale split_k to saturate GPU SMs on wide-K layers like
+    # Llama-3.1-8B down_proj (4096x14336) and o_proj (4096x4096) while keeping split_k=1 on large N.
+    if n < 1024:
+        block_n = 64
         num_warps = 2
-        split_k = 1
     else:
         block_n = 128
         num_warps = 4
+    grid_n = triton.cdiv(n, block_n)
+    if grid_n >= 80:
         split_k = 1
+    else:
+        target_blocks = 128 if k >= 8192 else 80
+        split_k = min(8, max(1, (target_blocks + grid_n - 1) // grid_n))
     split_k = max(1, min(split_k, n_groups))
     g_per_split = (n_groups + split_k - 1) // split_k
 
