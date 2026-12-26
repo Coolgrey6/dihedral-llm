@@ -13,12 +13,13 @@ pinned: false
 
 # Dihedral-E₈ `Llama-3.1-8B-Instruct` Live 3-Column Arena
 
-Side-by-side live comparison on Hugging Face **ZeroGPU**:
+Side-by-side live comparison on Hugging Face **ZeroGPU** (Pass 5):
 - **Left:** `meta-llama/Llama-3.1-8B-Instruct` **FP16** baseline
-- **Middle:** **3-bit `E8P`** (`2 KiB` L1-resident `E8P + E8_240` Triton CUDA kernel)
-- **Right:** **4-bit `E8P`** (`2 KiB` L1-resident `E8P + E8P` Triton CUDA kernel)
+- **Middle:** **3-bit Block-8 `GPTQ-E8P`** (`2 KiB` L1-resident fused QKV+MLP Triton CUDA kernel, `9.890` PPL)
+- **Right:** **4-bit Block-8 `GPTQ-E8P`** (`2 KiB` L1-resident fused QKV+MLP Triton CUDA kernel)
+- **Optional KV-Cache toggle:** `FP16 DynamicCache` vs real bit-packed 2-bit / 3-bit `PackedE8KVCache`
 
-A single frozen model skeleton (embeddings, norms, `lm_head`) stays in CPU RAM and swaps its 224 linear layers cleanly on the GPU between `FP16`, `e8p_3b`, and `e8p_4b` — reporting real per-mode VRAM and `tok/s` on every query.
+A single frozen model skeleton (embeddings, norms, `lm_head`) stays in CPU RAM and swaps its fused linear layers cleanly on the GPU between `FP16`, `e8p_3b_gptq`, and `e8p_4b_gptq` — reporting real per-mode VRAM, KV ratio, and `tok/s` on every query.
 
 ## Required Space Secrets
 

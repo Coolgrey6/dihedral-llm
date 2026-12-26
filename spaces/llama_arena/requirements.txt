@@ -6,4 +6,4 @@ huggingface_hub>=0.25.0
 triton>=3.0.0
 spaces>=0.30.0
 gradio>=5.0.0
-git+https://github.com/Coolgrey6/dihedral-llm.git
+git+https://github.com/Coolgrey6/dihedral-llm.git@7fa7341
