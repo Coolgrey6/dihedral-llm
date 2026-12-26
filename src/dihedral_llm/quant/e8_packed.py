@@ -370,10 +370,11 @@ class PackedE8Linear(nn.Module):
             self.register_buffer("bias", bias.detach().to(torch.float16).contiguous())
         else:
             self.register_buffer("bias", None)
-        # Per-instance non-registered caches avoid dict lookups on every forward()
-        self._cached_q_key: Optional[Tuple[str, torch.dtype]] = None
+        # Per-instance non-registered caches avoid dict/string allocs on every forward()
+        self._cached_q_dev: Optional[torch.device] = None
+        self._cached_q_dtype: Optional[torch.dtype] = None
         self._cached_q: Optional[torch.Tensor] = None
-        self._cached_lut_key: Optional[str] = None
+        self._cached_lut_dev: Optional[torch.device] = None
         self._cached_lut: Optional[torch.Tensor] = None
         self._cached_root_lut: Optional[torch.Tensor] = None
 
@@ -493,12 +494,12 @@ class PackedE8Linear(nn.Module):
         orig_dtype = x.dtype
         xp = F.pad(x, (0, self.pad)) if self.pad else x
         if xp.is_cuda and xp.dtype in (torch.float16, torch.bfloat16):
-            q_key = (str(xp.device), xp.dtype)
-            if self._cached_q_key != q_key or self._cached_q is None:
+            if self._cached_q is None or self._cached_q_dev != xp.device or self._cached_q_dtype != xp.dtype:
                 self._cached_q, _ = _get_rht_matrix(
                     self.group_size, self.seed, xp.device, xp.dtype
                 )
-                self._cached_q_key = q_key
+                self._cached_q_dev = xp.device
+                self._cached_q_dtype = xp.dtype
             orig_s = xp.shape
             xb = xp.reshape(*orig_s[:-1], orig_s[-1] // self.group_size, self.group_size)
             x_rot = torch.matmul(xb, self._cached_q).reshape(orig_s)
@@ -508,11 +509,10 @@ class PackedE8Linear(nn.Module):
         if x_rot.is_cuda and triton_available():
             m = x_rot.reshape(-1, x_rot.shape[-1]).shape[0]
             if self.codec == "e8p":
-                lut_key = str(x_rot.device)
-                if self._cached_lut_key != lut_key or self._cached_lut is None:
+                if self._cached_lut is None or self._cached_lut_dev != x_rot.device:
                     _, _, self._cached_lut, _ = get_e8p_tables(x_rot.device)
                     _, self._cached_root_lut, _ = get_e8_root_tables(x_rot.device)
-                    self._cached_lut_key = lut_key
+                    self._cached_lut_dev = x_rot.device
                 if m <= 4:
                     out = e8p_gemv_triton(
                         x_rot,
@@ -581,6 +581,18 @@ def _set_submodule(root: nn.Module, name: str, new_mod: nn.Module) -> None:
     setattr(parent, parts[-1], new_mod)
 
 
+def _sibling_seed_key(name: str) -> str:
+    """Group sibling Q/K/V and Gate/Up projections under a shared RHT seed so they fuse cleanly."""
+    parts = name.rsplit(".", 1)
+    if len(parts) == 2:
+        parent, leaf = parts
+        if leaf in ("q_proj", "k_proj", "v_proj"):
+            return f"{parent}.__qkv__"
+        if leaf in ("gate_proj", "up_proj"):
+            return f"{parent}.__gate_up__"
+    return name
+
+
 def pack_model_linear_weights(
     model: nn.Module,
     bits: int = 3,
@@ -591,6 +603,7 @@ def pack_model_linear_weights(
     codec: str = "e8p",
     target_device: Optional[torch.device] = None,
     verbose: bool = False,
+    fuse_projections: bool = False,
 ) -> Dict[str, float]:
     """Replace eligible nn.Linear layers in-place with real bit-packed PackedE8Linear.
 
@@ -614,16 +627,22 @@ def pack_model_linear_weights(
     n_params = 0
     fp16_bytes = 0
     packed_bytes = 0
+    shared_seeds: Dict[str, int] = {}
     t0 = time.perf_counter()
     for step, (idx, name, mod) in enumerate(targets, 1):
         n_el = mod.weight.numel()
         n_params += n_el
         fp16_bytes += n_el * 2 + (mod.bias.numel() * 2 if mod.bias is not None else 0)
+        if fuse_projections:
+            s_key = _sibling_seed_key(name)
+            layer_seed = shared_seeds.setdefault(s_key, seed + idx)
+        else:
+            layer_seed = seed + idx
         packed_mod = PackedE8Linear.from_linear(
             mod,
             bits=bits,
             group_size=group_size,
-            seed=seed + idx,
+            seed=layer_seed,
             refine_scale=refine_scale,
             codec=codec,
             target_device=target_device,
@@ -640,6 +659,12 @@ def pack_model_linear_weights(
     if target_device is not None:
         model.to(target_device)
 
+    fusion_stats: Dict[str, float] = {}
+    if fuse_projections and codec == "e8p":
+        from .e8_fused import fuse_packed_transformer_projections
+
+        fusion_stats = fuse_packed_transformer_projections(model)
+
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
@@ -647,7 +672,7 @@ def pack_model_linear_weights(
     packed_mb = packed_bytes / (1024.0 * 1024.0)
     ratio = (fp16_bytes / max(packed_bytes, 1)) if n_params else 1.0
     eff_bpp = (8.0 * packed_bytes / max(n_params, 1)) if n_params else 16.0
-    return {
+    out_stats: Dict[str, float] = {
         "n_layers": float(len(targets)),
         "n_params": float(n_params),
         "fp16_mb": round(fp16_mb, 2),
@@ -655,6 +680,8 @@ def pack_model_linear_weights(
         "compression_ratio": round(ratio, 3),
         "effective_bpp": round(eff_bpp, 3),
     }
+    out_stats.update(fusion_stats)
+    return out_stats
 
 
 def extract_submodules(model: nn.Module, names: Sequence[str]) -> Dict[str, nn.Module]:

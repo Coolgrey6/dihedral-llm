@@ -11,11 +11,16 @@ from .e8p_codec import (
     pack_e8p_weight,
     unpack_e8p_weight,
 )
+from .e8_fused import FusedPackedE8Group, fuse_packed_transformer_projections
+from .e8_kv_packed import PackedE8KVCache
 from .e8p_gptq import (
     calibrate_and_pack_model_e8p_gptq,
     compute_gptq_cholesky,
     pack_e8p_gptq_weight,
+    pack_e8s_gptq_weight,
     pack_linear_e8p_gptq,
+    pack_linear_e8s_gptq,
+    quantize_weight_gptq_control,
     rotate_hessian,
 )
 from .e8_packed import (
@@ -82,6 +87,8 @@ __all__ = [
     "SCALAR_OPT_STEP",
     "E8S_15B_STEP",
     "E8S_175B_STEP",
+    "FusedPackedE8Group",
+    "PackedE8KVCache",
     "PackedE8Linear",
     "PackedE8SLinear",
     "QuantizedKVCache",
@@ -103,6 +110,7 @@ __all__ = [
     "encode_e8p_16bit",
     "encode_e8s_codes",
     "extract_submodules",
+    "fuse_packed_transformer_projections",
     "fwht",
     "install_submodules",
     "load_packed_e8_layers",
@@ -115,13 +123,16 @@ __all__ = [
     "pack_e8_tensor",
     "pack_e8p_gptq_weight",
     "pack_e8p_weight",
+    "pack_e8s_gptq_weight",
     "pack_e8s_weight",
     "pack_linear_e8p_gptq",
+    "pack_linear_e8s_gptq",
     "pack_model_linear_weights",
     "quantize_e8_ball",
     "quantize_linear_weights",
     "quantize_scalar_rtn",
     "quantize_tensor",
+    "quantize_weight_gptq_control",
     "rht_forward",
     "rht_inverse",
     "rotate_hessian",

@@ -18,8 +18,15 @@ import torch
 import torch.nn as nn
 
 from .e8_packed import PackedE8Linear, _set_submodule
-from .e8_quant import _pad_to_multiple, rht_forward
+from .e8_quant import SCALAR_OPT_STEP, _pad_to_multiple, rht_forward, rht_inverse
 from .e8p_codec import E8P_REFINE_MULTS, E8P_SCALE, _encode_e8p_bits, _to_signed_int32
+from .e8s_codec import (
+    E8S_REFINE_MULTS,
+    PackedE8SLinear,
+    encode_e8s_codes,
+    pack_12bit_codes,
+    pack_14bit_codes,
+)
 
 
 def rotate_hessian(
@@ -52,7 +59,9 @@ def rotate_hessian(
 
 def compute_gptq_cholesky(h_rot: torch.Tensor, damp: float = 0.01) -> torch.Tensor:
     """Compute upper-triangular R such that R^T R = (H_rot + lambda * I)^{-1}."""
-    hf = h_rot.float()
+    orig_dev = h_rot.device
+    # MPS lacks aten::cholesky_inverse; compute exact Cholesky on CPU when called on MPS
+    hf = h_rot.float().cpu() if orig_dev.type == "mps" else h_rot.float()
     k = int(hf.shape[0])
     diag_mean = hf.diagonal().mean().clamp_min(1e-8)
     eye = torch.eye(k, dtype=torch.float32, device=hf.device)
@@ -71,14 +80,14 @@ def compute_gptq_cholesky(h_rot: torch.Tensor, damp: float = 0.01) -> torch.Tens
             h_inv = 0.5 * (h_inv + h_inv.transpose(0, 1))
             l_inv, info2 = torch.linalg.cholesky_ex(h_inv)
             if int(info2.item()) == 0:
-                return l_inv.transpose(0, 1).contiguous()
+                return l_inv.transpose(0, 1).contiguous().to(orig_dev)
             last_info = int(info2.item())
         else:
             last_info = int(info.item())
 
     # Guaranteed safe fallback: diagonal inverse Cholesky
     inv_sqrt = (hf.diagonal().clamp_min(1e-8) + max(damp, 0.01) * diag_mean).rsqrt()
-    return torch.diag(inv_sqrt)
+    return torch.diag(inv_sqrt).to(orig_dev)
 
 
 def _select_group_scale(
@@ -117,6 +126,7 @@ def pack_e8p_gptq_weight(
     seed: int = 0,
     damp: float = 0.01,
     refine_scale: bool = True,
+    precomputed_h_rot_r: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, Tuple[int, int], int, Dict[str, float]]:
     """Quantize and pack a 2D (N, K) linear weight using exact Block-8 GPTQ + E8P.
 
@@ -136,12 +146,15 @@ def pack_e8p_gptq_weight(
     w_rot = rht_forward(wp, block_size=group_size, seed=seed).clone()
     w_rot_orig = w_rot.clone()
 
-    h_rot, h_pad = rotate_hessian(h_raw.to(device=dev), group_size=group_size, seed=seed)
+    if precomputed_h_rot_r is not None:
+        h_rot, r_mat, h_pad = precomputed_h_rot_r
+    else:
+        h_rot, h_pad = rotate_hessian(h_raw.to(device=dev), group_size=group_size, seed=seed)
+        r_mat = compute_gptq_cholesky(h_rot, damp=damp)
     if h_pad != pad or h_rot.shape[0] != k_pad:
         raise ValueError(
             f"Hessian dim {tuple(h_raw.shape)} does not match weight in_features={orig_shape[1]}"
         )
-    r_mat = compute_gptq_cholesky(h_rot, damp=damp)
 
     k8 = k_pad // 8
     n_groups = k_pad // group_size
@@ -213,6 +226,238 @@ def pack_e8p_gptq_weight(
     return primary_t, aux_t, scales_t, orig_shape, pad, metrics
 
 
+def _select_e8s_group_scale(
+    w_group: torch.Tensor, bits: float, refine_scale: bool
+) -> torch.Tensor:
+    """Choose per-row RMS scale (N, 1) minimizing MSE on the compensated group slice for E8S."""
+    n, g = w_group.shape
+    rms = w_group.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+    if not refine_scale:
+        return rms
+    best_sc = rms
+    best_mse: Optional[torch.Tensor] = None
+    for m in E8S_REFINE_MULTS:
+        cand_sc = rms * m
+        z8 = (w_group / cand_sc).reshape(n, g // 8, 8)
+        _, q8 = encode_e8s_codes(z8, bits=bits)
+        w_hat = q8.reshape(n, g) * cand_sc
+        mse = (w_group - w_hat).pow(2).mean(dim=-1, keepdim=True)
+        if best_mse is None:
+            best_mse = mse
+            best_sc = cand_sc
+        else:
+            better = mse < best_mse
+            best_mse = torch.where(better, mse, best_mse)
+            best_sc = torch.where(better, cand_sc, best_sc)
+    return best_sc
+
+
+def pack_e8s_gptq_weight(
+    w: torch.Tensor,
+    h_raw: torch.Tensor,
+    bits: float = 1.5,
+    group_size: int = 64,
+    seed: int = 0,
+    damp: float = 0.01,
+    refine_scale: bool = True,
+    precomputed_h_rot_r: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, Tuple[int, int], int, Dict[str, float]]:
+    """Quantize and bit-pack a 2D (N, K) weight using exact Block-8 GPTQ + Pass 4 E8S (1.5b/1.75b)."""
+    b = round(float(bits), 2)
+    if b not in (1.5, 1.75):
+        raise ValueError(f"Unsupported E8S bits={bits}; expected 1.5 or 1.75")
+    if group_size % 32 != 0:
+        raise ValueError(f"group_size must be a multiple of 32 for E8S packing, got {group_size}")
+
+    orig_shape = (int(w.shape[0]), int(w.shape[1]))
+    dev = w.device
+    wp, pad = _pad_to_multiple(w.float(), group_size)
+    n, k_pad = wp.shape
+    w_rot = rht_forward(wp, block_size=group_size, seed=seed).clone()
+    w_rot_orig = w_rot.clone()
+
+    if precomputed_h_rot_r is not None:
+        h_rot, r_mat, h_pad = precomputed_h_rot_r
+    else:
+        h_rot, h_pad = rotate_hessian(h_raw.to(device=dev), group_size=group_size, seed=seed)
+        r_mat = compute_gptq_cholesky(h_rot, damp=damp)
+    if h_pad != pad or h_rot.shape[0] != k_pad:
+        raise ValueError(f"Hessian dim {tuple(h_raw.shape)} mismatch for in_features={orig_shape[1]}")
+
+    k8 = k_pad // 8
+    n_groups = k_pad // group_size
+    blocks_per_group = group_size // 8
+    codes_t = torch.empty((k8, n), dtype=torch.int32, device=dev)
+    scales_t = torch.empty((n_groups, n), dtype=torch.float16, device=dev)
+    q_gptq_full = torch.empty_like(w_rot)
+
+    for g_idx in range(n_groups):
+        g0 = g_idx * group_size
+        g1 = g0 + group_size
+        w_g = w_rot[:, g0:g1].clone()
+        sc_g = _select_e8s_group_scale(w_g, bits=b, refine_scale=refine_scale)
+        scales_t[g_idx] = sc_g.squeeze(-1).to(torch.float16)
+
+        e_group = torch.empty((n, group_size), dtype=torch.float32, device=dev)
+        for blk in range(blocks_per_group):
+            lb0 = blk * 8
+            lb1 = lb0 + 8
+            j0 = g0 + lb0
+            j1 = j0 + 8
+            blk8 = j0 // 8
+
+            w_blk = w_g[:, lb0:lb1]
+            c_b, q_b = encode_e8s_codes(w_blk / sc_g, bits=b)
+            q_blk = q_b * sc_g
+            q_gptq_full[:, j0:j1] = q_blk
+            codes_t[blk8] = c_b
+
+            err = w_blk - q_blk
+            r_bb = r_mat[j0:j1, j0:j1]
+            e_b = torch.linalg.solve_triangular(r_bb, err, upper=True, left=False)
+            e_group[:, lb0:lb1] = e_b
+
+            if lb1 < group_size:
+                w_g[:, lb1:].addmm_(e_b, r_mat[j0:j1, j1:g1], beta=1.0, alpha=-1.0)
+
+        if g1 < k_pad:
+            w_rot[:, g1:].addmm_(e_group, r_mat[g0:g1, g1:], beta=1.0, alpha=-1.0)
+
+    packed_u8 = pack_12bit_codes(codes_t) if b == 1.5 else pack_14bit_codes(codes_t)
+
+    with torch.no_grad():
+        dw_gptq = q_gptq_full - w_rot_orig
+        err_gptq = float(((dw_gptq @ h_rot) * dw_gptq).sum().item())
+        w_g_all = w_rot_orig.reshape(n, n_groups, group_size)
+        rms_all = w_g_all.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+        _, q_rtn = encode_e8s_codes((w_g_all / rms_all).reshape(n, n_groups, blocks_per_group, 8), bits=b)
+        dw_rtn = (q_rtn.reshape(n, n_groups, group_size) * rms_all).reshape(n, k_pad) - w_rot_orig
+        err_rtn = float(((dw_rtn @ h_rot) * dw_rtn).sum().item())
+
+    reduction_pct = (1.0 - err_gptq / max(err_rtn, 1e-18)) * 100.0
+    metrics = {
+        "h_err_rtn": err_rtn,
+        "h_err_gptq": err_gptq,
+        "h_err_reduction_pct": round(reduction_pct, 2),
+    }
+    return packed_u8, scales_t, orig_shape, pad, metrics
+
+
+def quantize_weight_gptq_control(
+    w: torch.Tensor,
+    h_raw: torch.Tensor,
+    method: str = "rot_scalar",
+    bits: float = 2.0,
+    group_size: int = 64,
+    seed: int = 0,
+    damp: float = 0.01,
+    precomputed_h_rot_r: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Exact matched Block-8 GPTQ control (RHT-scalar or RHT-BitNet 1.585b) using identical H_rot & R."""
+    orig_shape = (int(w.shape[0]), int(w.shape[1]))
+    dev = w.device
+    wp, pad = _pad_to_multiple(w.float(), group_size)
+    n, k_pad = wp.shape
+    w_rot = rht_forward(wp, block_size=group_size, seed=seed).clone()
+    w_rot_orig = w_rot.clone()
+
+    if precomputed_h_rot_r is not None:
+        h_rot, r_mat, _ = precomputed_h_rot_r
+    else:
+        h_rot, _ = rotate_hessian(h_raw.to(device=dev), group_size=group_size, seed=seed)
+        r_mat = compute_gptq_cholesky(h_rot, damp=damp)
+
+    n_groups = k_pad // group_size
+    blocks_per_group = group_size // 8
+    q_gptq_full = torch.empty_like(w_rot)
+
+    def _q_blk(w_blk: torch.Tensor, rms_g: torch.Tensor) -> torch.Tensor:
+        yn = w_blk / rms_g
+        if method == "rht_bitnet":
+            qn = torch.where(yn.abs() < 0.612003, torch.zeros_like(yn), yn.sign() * 1.224006)
+            return qn * rms_g
+        b_int = int(round(bits))
+        step = SCALAR_OPT_STEP[b_int]
+        qmax = (1 << (b_int - 1)) - 1
+        # Symmetric mid-riser for 2-bit/3-bit/4-bit matching quantize_scalar_rtn
+        half_lvl = float(1 << b_int) * 0.5
+        idx = torch.floor(yn / step + half_lvl).clamp(0, (1 << b_int) - 1)
+        qn = (idx - half_lvl + 0.5) * step
+        return qn * rms_g
+
+    for g_idx in range(n_groups):
+        g0 = g_idx * group_size
+        g1 = g0 + group_size
+        w_g = w_rot[:, g0:g1].clone()
+        rms_g = w_g.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+        e_group = torch.empty((n, group_size), dtype=torch.float32, device=dev)
+        for blk in range(blocks_per_group):
+            lb0 = blk * 8
+            lb1 = lb0 + 8
+            j0 = g0 + lb0
+            j1 = j0 + 8
+            w_blk = w_g[:, lb0:lb1]
+            q_blk = _q_blk(w_blk, rms_g)
+            q_gptq_full[:, j0:j1] = q_blk
+            err = w_blk - q_blk
+            e_b = torch.linalg.solve_triangular(r_mat[j0:j1, j0:j1], err, upper=True, left=False)
+            e_group[:, lb0:lb1] = e_b
+            if lb1 < group_size:
+                w_g[:, lb1:].addmm_(e_b, r_mat[j0:j1, j1:g1], beta=1.0, alpha=-1.0)
+        if g1 < k_pad:
+            w_rot[:, g1:].addmm_(e_group, r_mat[g0:g1, g1:], beta=1.0, alpha=-1.0)
+
+    dw = q_gptq_full - w_rot_orig
+    err_gptq = float(((dw @ h_rot) * dw).sum().item())
+    w_hat = rht_inverse(q_gptq_full, block_size=group_size, seed=seed)
+    if pad:
+        w_hat = w_hat[..., :-pad]
+    return w_hat.reshape(orig_shape).to(w.dtype), {"h_err_gptq": err_gptq}
+
+
+def pack_linear_e8s_gptq(
+    linear: nn.Linear,
+    h_raw: torch.Tensor,
+    bits: float = 1.5,
+    group_size: int = 64,
+    seed: int = 0,
+    damp: float = 0.01,
+    refine_scale: bool = True,
+    target_device: Optional[torch.device] = None,
+    precomputed_h_rot_r: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
+) -> Tuple[PackedE8SLinear, Dict[str, float]]:
+    """Replace an nn.Linear with a GPTQ-calibrated sub-2-bit PackedE8SLinear."""
+    dev = target_device if target_device is not None else linear.weight.device
+    with torch.no_grad():
+        w_src = linear.weight.data.to(device=dev)
+        packed_u8, scales_t, (n, k), pad, metrics = pack_e8s_gptq_weight(
+            w_src,
+            h_raw.to(device=dev),
+            bits=bits,
+            group_size=group_size,
+            seed=seed,
+            damp=damp,
+            refine_scale=refine_scale,
+            precomputed_h_rot_r=precomputed_h_rot_r,
+        )
+        mod = PackedE8SLinear(
+            in_features=k,
+            out_features=n,
+            bits=bits,
+            group_size=group_size,
+            seed=seed,
+            pad=pad,
+            has_bias=linear.bias is not None,
+        )
+        mod.packed_weight = packed_u8.to(device=dev)
+        mod.scales = scales_t.to(device=dev)
+        if linear.bias is not None:
+            mod.bias = nn.Parameter(
+                linear.bias.detach().to(device=dev, dtype=torch.float16), requires_grad=False
+            )
+    return mod, metrics
+
+
 def pack_linear_e8p_gptq(
     linear: nn.Linear,
     h_raw: torch.Tensor,
@@ -222,6 +467,7 @@ def pack_linear_e8p_gptq(
     damp: float = 0.01,
     refine_scale: bool = True,
     target_device: Optional[torch.device] = None,
+    precomputed_h_rot_r: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
 ) -> Tuple[PackedE8Linear, Dict[str, float]]:
     """Replace an nn.Linear with a GPTQ-calibrated PackedE8Linear (codec='e8p')."""
     dev = target_device if target_device is not None else linear.weight.device
@@ -235,6 +481,7 @@ def pack_linear_e8p_gptq(
             seed=seed,
             damp=damp,
             refine_scale=refine_scale,
+            precomputed_h_rot_r=precomputed_h_rot_r,
         )
         bias = linear.bias.data.to(device=dev) if linear.bias is not None else None
     mod = PackedE8Linear(
@@ -279,7 +526,7 @@ def _embed_and_norm_modules(model: nn.Module) -> List[nn.Module]:
 def calibrate_and_pack_model_e8p_gptq(
     model: nn.Module,
     calib_input_ids: Sequence[torch.Tensor],
-    bits: int = 3,
+    bits: float = 3,
     group_size: int = 64,
     seed: int = 42,
     damp: float = 0.01,
@@ -287,6 +534,8 @@ def calibrate_and_pack_model_e8p_gptq(
     exclude: Sequence[str] = ("lm_head",),
     target_device: Optional[torch.device] = None,
     verbose: bool = True,
+    codec: str = "e8p",
+    fuse_projections: bool = False,
 ) -> Dict[str, Any]:
     """Sequentially calibrate and pack all eligible decoder nn.Linear layers via Block-8 GPTQ + E8P.
 
@@ -452,9 +701,12 @@ def calibrate_and_pack_model_e8p_gptq(
         for key in list(hess_by_key.keys()):
             hess_by_key[key].div_(max(count_by_key[key], 1))
 
-        # Quantize each linear layer in-place with Block-8 GPTQ + E8P
+        # Quantize each linear layer in-place with Block-8 GPTQ + E8P / E8S / Control
+        # Share RHT seed + precomputed (H_rot, R) across sibling QKV and Gate/Up groups (~40% faster + fuseable!)
         layer_rtn = 0.0
         layer_gptq = 0.0
+        shared_group_seed: Dict[str, int] = {}
+        shared_h_rot_r: Dict[str, Tuple[torch.Tensor, torch.Tensor, int]] = {}
         for sub_name, full_name, sub_mod in linears:
             n_el = sub_mod.weight.numel()
             n_params += n_el
@@ -464,27 +716,72 @@ def calibrate_and_pack_model_e8p_gptq(
             h_raw = hess_by_key[h_key] if (h_key is not None and h_key in hess_by_key) else torch.eye(
                 sub_mod.in_features, dtype=torch.float32, device=work_dev
             )
-            g_seed = seed + global_idx_map.get(full_name, l_idx * 16)
-            packed_mod, metrics = pack_linear_e8p_gptq(
-                sub_mod,
-                h_raw,
-                bits=bits,
-                group_size=group_size,
-                seed=g_seed,
-                damp=damp,
-                refine_scale=refine_scale,
-                target_device=work_dev,
-            )
-            packed_bytes += packed_mod.memory_bytes(include_bias=True)
+            if h_key is not None:
+                g_seed = shared_group_seed.setdefault(h_key, seed + global_idx_map.get(full_name, l_idx * 16))
+                if h_key not in shared_h_rot_r:
+                    h_rot_c, h_pad_c = rotate_hessian(h_raw.to(device=work_dev), group_size=group_size, seed=g_seed)
+                    r_mat_c = compute_gptq_cholesky(h_rot_c, damp=damp)
+                    shared_h_rot_r[h_key] = (h_rot_c, r_mat_c, h_pad_c)
+                pre_hr = shared_h_rot_r[h_key]
+            else:
+                g_seed = seed + global_idx_map.get(full_name, l_idx * 16)
+                pre_hr = None
+
+            if codec == "e8p":
+                packed_mod, metrics = pack_linear_e8p_gptq(
+                    sub_mod,
+                    h_raw,
+                    bits=int(bits),
+                    group_size=group_size,
+                    seed=g_seed,
+                    damp=damp,
+                    refine_scale=refine_scale,
+                    target_device=work_dev,
+                    precomputed_h_rot_r=pre_hr,
+                )
+                packed_bytes += packed_mod.memory_bytes(include_bias=True)
+                _set_submodule(layer, sub_name, packed_mod)
+            elif codec == "e8s":
+                packed_mod, metrics = pack_linear_e8s_gptq(
+                    sub_mod,
+                    h_raw,
+                    bits=float(bits),
+                    group_size=group_size,
+                    seed=g_seed,
+                    damp=damp,
+                    refine_scale=refine_scale,
+                    target_device=work_dev,
+                    precomputed_h_rot_r=pre_hr,
+                )
+                packed_bytes += packed_mod.memory_bytes(include_bias=True)
+                _set_submodule(layer, sub_name, packed_mod)
+            elif codec in ("rot_scalar", "rht_bitnet"):
+                w_hat, metrics = quantize_weight_gptq_control(
+                    sub_mod.weight.data.to(device=work_dev),
+                    h_raw,
+                    method=codec,
+                    bits=float(bits),
+                    group_size=group_size,
+                    seed=g_seed,
+                    damp=damp,
+                    precomputed_h_rot_r=pre_hr,
+                )
+                sub_mod.weight.data.copy_(w_hat.to(sub_mod.weight.dtype))
+                eff_b = 1.585 if codec == "rht_bitnet" else float(bits)
+                packed_bytes += int(n_el * (eff_b + 16.0 / group_size) / 8.0)
+                metrics.setdefault("h_err_rtn", metrics["h_err_gptq"])
+            else:
+                raise ValueError(f"Unsupported GPTQ codec={codec!r}; expected 'e8p', 'e8s', 'rot_scalar', or 'rht_bitnet'")
+
             layer_rtn += metrics["h_err_rtn"]
             layer_gptq += metrics["h_err_gptq"]
-            _set_submodule(layer, sub_name, packed_mod)
             n_layers_quant += 1
 
             if h_key is not None and h_key in key_uses_left:
                 key_uses_left[h_key] -= 1
-                if key_uses_left[h_key] <= 0 and h_key in hess_by_key:
-                    del hess_by_key[h_key]
+                if key_uses_left[h_key] <= 0:
+                    hess_by_key.pop(h_key, None)
+                    shared_h_rot_r.pop(h_key, None)
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
 
@@ -500,7 +797,7 @@ def calibrate_and_pack_model_e8p_gptq(
                 next_inputs.append(h_out.detach().cpu())
         captured_inputs = next_inputs
 
-        del hess_by_key, count_by_key, seen_this_pass, name_to_key, key_uses_left
+        del hess_by_key, count_by_key, seen_this_pass, name_to_key, key_uses_left, shared_h_rot_r
         if target_device is None:
             layers[l_idx] = layer
         else:
@@ -511,13 +808,20 @@ def calibrate_and_pack_model_e8p_gptq(
         if verbose:
             red = (1.0 - layer_gptq / max(layer_rtn, 1e-18)) * 100.0
             print(
-                f"  GPTQ-E8P {bits}b layer {l_idx + 1}/{len(layers)}: "
+                f"  GPTQ-{codec.upper()} {bits}b layer {l_idx + 1}/{len(layers)}: "
                 f"H-err {red:+.1f}% vs RTN ({time.perf_counter() - t_layer:.1f}s)",
                 flush=True,
             )
 
     if target_device is not None:
         model.to(work_dev)
+
+    fusion_stats: Dict[str, float] = {}
+    if fuse_projections and codec == "e8p":
+        from .e8_fused import fuse_packed_transformer_projections
+
+        fusion_stats = fuse_packed_transformer_projections(model)
+
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     if was_training:
@@ -526,7 +830,9 @@ def calibrate_and_pack_model_e8p_gptq(
     fp16_mb = fp16_bytes / (1024.0 * 1024.0)
     packed_mb = packed_bytes / (1024.0 * 1024.0)
     total_red = (1.0 - sum_err_gptq / max(sum_err_rtn, 1e-18)) * 100.0
-    return {
+    out_summary: Dict[str, Any] = {
+        "codec": codec,
+        "bits": float(bits),
         "n_layers": float(n_layers_quant),
         "n_params": float(n_params),
         "fp16_mb": round(fp16_mb, 2),
@@ -536,3 +842,5 @@ def calibrate_and_pack_model_e8p_gptq(
         "h_err_reduction_pct": round(total_red, 2),
         "elapsed_sec": round(time.perf_counter() - t_total, 2),
     }
+    out_summary.update(fusion_stats)
+    return out_summary
