@@ -164,8 +164,7 @@ if HAS_TRITON:
         sc_base = pid_bh * T
         t_local = tl.arange(0, BLOCK_T)
 
-        t_cur = t_start
-        while t_cur < t_end:
+        for t_cur in range(t_start, t_end, BLOCK_T):
             t_offs = t_cur + t_local
             mask_t = t_offs < t_end
 
@@ -202,7 +201,6 @@ if HAS_TRITON:
             a5 += tl.sum(ps * q5[None, :], axis=1)
             a6 += tl.sum(ps * q6[None, :], axis=1)
             a7 += tl.sum(ps * q7[None, :], axis=1)
-            t_cur += BLOCK_T
 
         D = D8 * 8
         total_q_heads = tl.num_programs(0) * GQA_GROUP
@@ -310,7 +308,7 @@ def packed_e8p_qk_scores(
     gqa = h_q // h_kv
 
     if triton_available() and q.is_cuda and k_codes_t.is_cuda:
-        _, lut_packed, _ = get_e8p_tables(q.device)
+        _, _, lut_packed, _ = get_e8p_tables(q.device)
         _, root_lut_packed, _ = get_e8_root_tables(q.device)
         q_c = q.contiguous()
         k_codes_c = k_codes_t.contiguous()
@@ -385,7 +383,7 @@ def packed_e8p_pv_out(
     gqa = h_q // h_kv
 
     if triton_available() and probs.is_cuda and v_codes.is_cuda:
-        _, lut_packed, _ = get_e8p_tables(probs.device)
+        _, _, lut_packed, _ = get_e8p_tables(probs.device)
         _, root_lut_packed, _ = get_e8_root_tables(probs.device)
         p_c = probs.float().contiguous()
         v_codes_c = v_codes.contiguous()
