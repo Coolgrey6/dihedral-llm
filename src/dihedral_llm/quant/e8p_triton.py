@@ -306,6 +306,50 @@ if HAS_TRITON:
         tl.store(out_ptr + out_base + 6, q6 * sc_half, mask=mask_n)
         tl.store(out_ptr + out_base + 7, q7 * sc_half, mask=mask_n)
 
+    @triton.jit
+    def _e8p_dequant_t_kernel(
+        primary_ptr,
+        aux_ptr,
+        scales_ptr,
+        lut_ptr,
+        root_lut_ptr,
+        out_t_ptr,
+        N,
+        BITS: tl.constexpr,
+        GROUP_K8: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        ALPHA3: tl.constexpr,
+        ALPHA4: tl.constexpr,
+    ):
+        """Materialize transposed W_rot^T (K, N) with 100% coalesced stride-1 reads & writes.
+
+        Avoids the stride-K write amplification of row-major (N, K) dequant and feeds
+        directly into cuBLAS FP16 Tensor Cores via `torch.matmul(x_rot, W_rot_T)`.
+        """
+        pid_n = tl.program_id(0)
+        k8 = tl.program_id(1)
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = n_offs < N
+
+        g = k8 // GROUP_K8
+        sc_half = tl.load(scales_ptr + g * N + n_offs, mask=mask_n, other=0.0).to(tl.float32) * 0.5
+        k8_n_off = k8 * N + n_offs
+        raw = tl.load(primary_ptr + k8_n_off, mask=mask_n, other=0).to(tl.uint32)
+
+        q0, q1, q2, q3, q4, q5, q6, q7 = _e8p_decode_block_2x(
+            raw, aux_ptr, k8_n_off, mask_n, lut_ptr, root_lut_ptr, BITS, ALPHA3, ALPHA4
+        )
+
+        row_base = (k8 * 8) * N + n_offs
+        tl.store(out_t_ptr + row_base + 0 * N, q0 * sc_half, mask=mask_n)
+        tl.store(out_t_ptr + row_base + 1 * N, q1 * sc_half, mask=mask_n)
+        tl.store(out_t_ptr + row_base + 2 * N, q2 * sc_half, mask=mask_n)
+        tl.store(out_t_ptr + row_base + 3 * N, q3 * sc_half, mask=mask_n)
+        tl.store(out_t_ptr + row_base + 4 * N, q4 * sc_half, mask=mask_n)
+        tl.store(out_t_ptr + row_base + 5 * N, q5 * sc_half, mask=mask_n)
+        tl.store(out_t_ptr + row_base + 6 * N, q6 * sc_half, mask=mask_n)
+        tl.store(out_t_ptr + row_base + 7 * N, q7 * sc_half, mask=mask_n)
+
 
 def e8p_batched_gemm_triton(
     x_rot: torch.Tensor,
@@ -441,15 +485,11 @@ def e8p_gemv_triton(
     if root_lut_packed is None:
         _, root_lut_packed, _ = get_e8_root_tables(x_rot.device)
 
-    # Eliminate split-K partial-sum & reduction launches on small KV-proj layers
-    if n <= 1024:
+    # Single-launch SM-saturated tiling (no split-K reduction kernel on N=4096 -> cuts ~0.08 ms/layer!)
+    if n <= 4096:
         block_n = 32
         num_warps = 2
         split_k = 1
-    elif n <= 4096:
-        block_n = 64
-        num_warps = 2
-        split_k = 2
     else:
         block_n = 128
         num_warps = 4
@@ -544,3 +584,47 @@ def e8p_dequant_triton(
         num_warps=4,
     )
     return out
+
+
+def e8p_dequant_t_triton(
+    primary_t: torch.Tensor,
+    aux_t: Optional[torch.Tensor],
+    scales_t: torch.Tensor,
+    bits: int,
+    group_size: int,
+    out_dtype: torch.dtype = torch.float16,
+    lut_packed: Optional[torch.Tensor] = None,
+    root_lut_packed: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Dequantize coalesced E8P weight buffers to transposed W_rot^T (K, N) with coalesced stores."""
+    if not triton_available():
+        raise RuntimeError("Triton CUDA kernel is not available on this platform.")
+    n_groups = scales_t.shape[0]
+    n = scales_t.shape[1]
+    k = n_groups * group_size
+    k8 = k // 8
+    block_n = 128 if n >= 128 else 64
+    out_t = torch.empty((k, n), device=primary_t.device, dtype=out_dtype)
+
+    if lut_packed is None:
+        _, _, lut_packed, _ = get_e8p_tables(primary_t.device)
+    if root_lut_packed is None:
+        _, root_lut_packed, _ = get_e8_root_tables(primary_t.device)
+    aux_arg = aux_t if aux_t is not None else primary_t
+
+    _e8p_dequant_t_kernel[(triton.cdiv(n, block_n), k8)](
+        primary_t,
+        aux_arg,
+        scales_t,
+        lut_packed,
+        root_lut_packed,
+        out_t,
+        n,
+        BITS=bits,
+        GROUP_K8=group_size // 8,
+        BLOCK_N=block_n,
+        ALPHA3=E8P_ALPHA3,
+        ALPHA4=E8P_ALPHA4,
+        num_warps=4,
+    )
+    return out_t

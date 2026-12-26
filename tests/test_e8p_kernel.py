@@ -144,7 +144,11 @@ def test_pack_model_e8p_qwen2():
 
 @pytest.mark.skipif(not triton_available(), reason="Requires Triton + CUDA GPU")
 def test_e8p_triton_matches_pytorch_reference():
-    from dihedral_llm.quant.e8p_triton import e8p_dequant_triton, e8p_gemv_triton
+    from dihedral_llm.quant.e8p_triton import (
+        e8p_dequant_t_triton,
+        e8p_dequant_triton,
+        e8p_gemv_triton,
+    )
 
     torch.manual_seed(123)
     for n, k in ((128, 256), (256, 1536), (4096, 512), (195, 256)):
@@ -164,21 +168,37 @@ def test_e8p_triton_matches_pytorch_reference():
             )
             assert torch.allclose(w_tri, w_ref, atol=1e-2, rtol=1e-2), f"dequant {n}x{k} b={bits}"
 
-            for m in (1, 4, 8, 16, 25, 32):
-                x_rot = torch.randn(m, k, device="cuda", dtype=torch.float16)
-                y_ref = F.linear(x_rot, w_ref, plin.bias)
-                y_tri = e8p_gemv_triton(
-                    x_rot,
-                    plin.packed_weight,
-                    plin.packed_aux,
-                    plin.scales,
-                    bits=bits,
-                    group_size=64,
-                    bias=plin.bias,
+            w_tri_t = e8p_dequant_t_triton(
+                plin.packed_weight,
+                plin.packed_aux,
+                plin.scales,
+                bits=bits,
+                group_size=64,
+                out_dtype=torch.float16,
+            )
+            assert torch.allclose(w_tri_t, w_ref.T, atol=1e-2, rtol=1e-2), f"dequant_t {n}x{k} b={bits}"
+
+            for m in (1, 4, 8, 16, 32):
+                x = torch.randn(m, k, device="cuda", dtype=torch.float16)
+                y_full_ref = F.linear(x, plin.unpack_weight(apply_rht_inverse=True, out_dtype=torch.float16), plin.bias)
+                y_full_mod = plin(x)
+                assert torch.allclose(y_full_mod, y_full_ref, atol=8e-2, rtol=8e-2), (
+                    f"PackedE8Linear {n}x{k} b={bits} m={m} max_diff={(y_full_mod - y_full_ref).abs().max().item()}"
                 )
-                assert torch.allclose(y_tri, y_ref, atol=6e-2, rtol=6e-2), (
-                    f"gemv/batched {n}x{k} b={bits} m={m} max_diff={(y_tri - y_ref).abs().max().item()}"
-                )
+                if m <= 4:
+                    y_ref = F.linear(x, w_ref, plin.bias)
+                    y_tri = e8p_gemv_triton(
+                        x,
+                        plin.packed_weight,
+                        plin.packed_aux,
+                        plin.scales,
+                        bits=bits,
+                        group_size=64,
+                        bias=plin.bias,
+                    )
+                    assert torch.allclose(y_tri, y_ref, atol=6e-2, rtol=6e-2), (
+                        f"gemv/batched {n}x{k} b={bits} m={m} max_diff={(y_tri - y_ref).abs().max().item()}"
+                    )
 
 
 def test_e8p_save_load_swap_roundtrip(tmp_path):

@@ -104,7 +104,7 @@ from pathlib import Path
 
 CFG = json.loads({cfg_json!r})
 WORK = Path("/kaggle/working")
-REPO = WORK / "dihedral-llm"
+REPO = Path("/tmp/dihedral-llm")
 LOG_PATH = WORK / "job_stdout.log"
 META_PATH = WORK / "job_meta.json"
 
@@ -165,14 +165,20 @@ def main() -> int:
 
             # Optional Hugging Face login via Kaggle User Secrets (never logs token)
             hf_secret = CFG["hf_secret"]
+            env["HF_LOGIN_OK"] = "0"
             if hf_secret:
                 _log(f"Logging in to Hugging Face via Kaggle secret {{hf_secret!r}}...", log_f)
-                from kaggle_secrets import UserSecretsClient
-                from huggingface_hub import login
+                try:
+                    from kaggle_secrets import UserSecretsClient
+                    from huggingface_hub import login
 
-                token = UserSecretsClient().get_secret(hf_secret)
-                login(token=token, add_to_git_credential=False)
-                env["HF_TOKEN"] = token
+                    token = UserSecretsClient().get_secret(hf_secret)
+                    login(token=token, add_to_git_credential=False)
+                    env["HF_TOKEN"] = token
+                    env["HF_LOGIN_OK"] = "1"
+                    _log("Hugging Face login succeeded.", log_f)
+                except Exception as exc:
+                    _log(f"Warning: HF secret {{hf_secret!r}} unavailable in headless kernel ({{exc}})", log_f)
 
             # Clone or update repo
             if not REPO.is_dir():

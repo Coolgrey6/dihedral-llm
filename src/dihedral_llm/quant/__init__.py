@@ -51,7 +51,12 @@ from .e8_quant import (
     rht_inverse,
     sigma3,
 )
-from .e8p_triton import e8p_batched_gemm_triton, e8p_dequant_triton, e8p_gemv_triton
+from .e8p_triton import (
+    e8p_batched_gemm_triton,
+    e8p_dequant_t_triton,
+    e8p_dequant_triton,
+    e8p_gemv_triton,
+)
 from .e8s_codec import (
     E8S_15B_STEP,
     E8S_175B_STEP,
@@ -89,6 +94,7 @@ __all__ = [
     "e8_ball_count",
     "e8_ball_kmax",
     "e8p_batched_gemm_triton",
+    "e8p_dequant_t_triton",
     "e8p_dequant_triton",
     "e8p_gemv_triton",
     "e8s_15b_gemm_triton",

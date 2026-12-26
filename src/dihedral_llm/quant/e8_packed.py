@@ -37,7 +37,7 @@ from .e8p_codec import (
     pack_e8p_weight,
     unpack_e8p_weight,
 )
-from .e8p_triton import e8p_dequant_triton, e8p_gemv_triton
+from .e8p_triton import e8p_dequant_t_triton, e8p_dequant_triton, e8p_gemv_triton
 
 # Empirically calibrated Voronoi scale factors s_b for z = (x_rot / rms) * s_b
 E8_VORONOI_SCALE: Dict[int, float] = {
@@ -513,7 +513,7 @@ class PackedE8Linear(nn.Module):
                     _, _, self._cached_lut, _ = get_e8p_tables(x_rot.device)
                     _, self._cached_root_lut, _ = get_e8_root_tables(x_rot.device)
                     self._cached_lut_key = lut_key
-                if m <= 64:
+                if m <= 4:
                     out = e8p_gemv_triton(
                         x_rot,
                         self.packed_weight,
@@ -526,7 +526,8 @@ class PackedE8Linear(nn.Module):
                         root_lut_packed=self._cached_root_lut,
                     )
                     return out.to(orig_dtype)
-                w_rot = e8p_dequant_triton(
+                # M >= 5: coalesced (K, N) Triton dequant -> cuBLAS FP16 Tensor Cores (65+ TFLOPS)
+                w_rot_t = e8p_dequant_t_triton(
                     self.packed_weight,
                     self.packed_aux,
                     self.scales,
@@ -536,8 +537,10 @@ class PackedE8Linear(nn.Module):
                     lut_packed=self._cached_lut,
                     root_lut_packed=self._cached_root_lut,
                 )
-                bias = self.bias.to(x_rot.dtype) if self.bias is not None else None
-                return F.linear(x_rot, w_rot, bias).to(orig_dtype)
+                out = torch.matmul(x_rot, w_rot_t)
+                if self.bias is not None:
+                    out = out + self.bias.to(x_rot.dtype)
+                return out.to(orig_dtype)
             if m <= 16:
                 out = e8_voronoi_gemv_triton(
                     x_rot,

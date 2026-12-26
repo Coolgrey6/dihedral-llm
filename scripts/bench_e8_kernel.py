@@ -392,7 +392,7 @@ def main() -> None:
         "bits": args.bits,
         "group_size": args.group_size,
         "layers": bench_single_layers(
-            [(256, 1536), (4096, 4096), (11008, 4096), (14336, 4096)],
+            [(256, 1536), (4096, 4096), (4096, 14336), (11008, 4096), (14336, 4096)],
             args.bits,
             device,
             args.group_size,
