@@ -537,7 +537,7 @@ class PackedE8Linear(nn.Module):
                 xp.reshape(*orig_s[:-1], orig_s[-1] // self.group_size, self.group_size),
                 self._cached_q,
             ).reshape(orig_s)
-            if m <= 8:
+            if m <= 8 and self.group_size == 64:
                 return e8p_gemv_cuda(
                     x_rot,
                     self.packed_weight,

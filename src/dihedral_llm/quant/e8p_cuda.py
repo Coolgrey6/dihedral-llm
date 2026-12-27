@@ -51,7 +51,7 @@ def _load_extension() -> Any:
         from torch.utils.cpp_extension import load
 
         _EXT_MODULE = load(
-            name="dihedral_e8p_cuda_v1",
+            name="dihedral_e8p_cuda_v2",
             sources=[str(cu_path)],
             extra_cuda_cflags=[
                 "-O3",
@@ -82,12 +82,15 @@ def cuda_ext_error() -> Optional[str]:
 
 
 def _choose_split_k(m: int, n: int, k: int, n_groups: int, sm_count: int) -> int:
-    """Choose Split-K factor targeting ~6-8 active blocks/SM for full HBM2e saturation."""
+    """Choose Split-K factor targeting ~8-12 active blocks/SM with 3 KiB shared-memory occupancy."""
     grid_n = (n + 127) // 128
     m_tile = 1 if m == 1 else (4 if m <= 4 else 8)
     grid_m = (m + m_tile - 1) // m_tile
     base_blocks = grid_n * grid_m
-    target_blocks = max(128, 6 * sm_count) if k >= 8192 else max(96, 4 * sm_count)
+    target_blocks = max(128, 8 * sm_count) if k >= 8192 else max(96, 4 * sm_count)
+    if base_blocks >= target_blocks // 2 and n >= 32768:
+        # Large N (e.g. gate_up_fused N=57344 -> 448 blocks): split_k=1 avoids partial reduction HBM traffic
+        return 1
     if base_blocks >= target_blocks:
         return 1
     sk = (target_blocks + base_blocks - 1) // base_blocks
