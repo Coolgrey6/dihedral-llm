@@ -377,6 +377,7 @@ class PackedE8Linear(nn.Module):
         self._cached_lut_dev: Optional[torch.device] = None
         self._cached_lut: Optional[torch.Tensor] = None
         self._cached_root_lut: Optional[torch.Tensor] = None
+        self._cached_gemv_max_m: int = 4
 
     @classmethod
     def from_linear(
@@ -512,8 +513,11 @@ class PackedE8Linear(nn.Module):
                 if self._cached_lut is None or self._cached_lut_dev != x_rot.device:
                     _, _, self._cached_lut, _ = get_e8p_tables(x_rot.device)
                     _, self._cached_root_lut, _ = get_e8_root_tables(x_rot.device)
+                    # On Ampere+ high-SM GPUs (A100/H100, cc >= 8.0), coalesced dequant_t + cuBLAS
+                    # Tensor Cores is ~3x faster than batched GEMV even at M=2..4; keep M<=4 for T4.
+                    self._cached_gemv_max_m = 1 if torch.cuda.get_device_capability(x_rot.device)[0] >= 8 else 4
                     self._cached_lut_dev = x_rot.device
-                if m <= 4:
+                if m <= self._cached_gemv_max_m:
                     out = e8p_gemv_triton(
                         x_rot,
                         self.packed_weight,
@@ -526,7 +530,7 @@ class PackedE8Linear(nn.Module):
                         root_lut_packed=self._cached_root_lut,
                     )
                     return out.to(orig_dtype)
-                # M >= 5: coalesced (K, N) Triton dequant -> cuBLAS FP16 Tensor Cores (65+ TFLOPS)
+                # M > gemv_max_m: coalesced (K, N) Triton dequant -> cuBLAS Tensor Cores
                 w_rot_t = e8p_dequant_t_triton(
                     self.packed_weight,
                     self.packed_aux,

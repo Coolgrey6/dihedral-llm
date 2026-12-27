@@ -244,3 +244,17 @@ def test_e8p_save_load_swap_roundtrip(tmp_path):
         with torch.no_grad():
             y_restored = orig_copy(x)
         assert torch.allclose(y_fp, y_restored, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.skipif(not triton_available(), reason="Requires Triton + CUDA GPU")
+def test_encode_e8p_16bit_triton_matches_cpu_reference_bit_exact():
+    from dihedral_llm.quant.e8p_triton import encode_e8p_16bit_triton
+
+    g = torch.Generator().manual_seed(2026)
+    x_cpu = torch.randn(4096, 8, generator=g) * 1.8
+    x_cpu[0] = 100.0
+    x_cpu[1] = torch.tensor([-50.0, 20.0, -3.0, 4.0, 1.0, -2.0, 8.0, -9.0])
+    c_cpu, q_cpu = encode_e8p_16bit(x_cpu)
+    c_tri, q_tri = encode_e8p_16bit_triton(x_cpu.cuda())
+    assert torch.equal(c_tri.cpu(), c_cpu)
+    assert torch.equal(q_tri.cpu(), q_cpu)

@@ -312,6 +312,7 @@ class PackedE8KVCache(_HFCacheBase):
         value_states: torch.Tensor,
         layer_idx: int,
         cache_kwargs: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         st = self._ensure_layer(layer_idx)
         bsz, n_heads, new_t, head_dim = key_states.shape

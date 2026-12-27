@@ -35,6 +35,7 @@ E8P_REFINE_MULTS: Tuple[float, ...] = (0.90, 1.00, 1.12)
 
 _E8P_CACHE: Dict[str, Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _KEY_TO_IDX_CACHE: Dict[str, torch.Tensor] = {}
+_SHIFT_CACHE: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
 _ROOT_CACHE: Dict[str, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 
@@ -118,6 +119,17 @@ def _get_key_to_idx(device: torch.device) -> torch.Tensor:
     return cached
 
 
+def _get_bit_shifts(device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+    key = str(device)
+    cached = _SHIFT_CACHE.get(key)
+    if cached is None:
+        s8 = torch.tensor([1 << (2 * j) for j in range(8)], dtype=torch.int64, device=device)
+        b7 = torch.tensor([1 << j for j in range(7)], dtype=torch.int64, device=device)
+        cached = (s8, b7)
+        _SHIFT_CACHE[key] = cached
+    return cached
+
+
 def get_e8_root_tables(
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -146,15 +158,25 @@ def encode_e8p_16bit(x8: torch.Tensor, chunk_size: int = 8192) -> Tuple[torch.Te
 
     Uses an exact O(8) Conway-Sloane fast path (~30-50x faster than brute-force) that handles
     >90% of blocks via a 128 KiB reverse lookup table, falling back to exact 512-pattern
-    search ONLY on the small out-of-codebook boundary subset.
+    search ONLY on the small out-of-codebook boundary subset. On CUDA with Triton, dispatches
+    to a bit-exact single-launch Triton kernel with zero GPU->CPU sync stalls.
     """
     if x8.shape[-1] != 8:
         raise ValueError(f"Expected last dim == 8, got {x8.shape[-1]}")
+    if x8.is_cuda:
+        from .e8_triton import triton_available
+
+        if triton_available():
+            from .e8p_triton import encode_e8p_16bit_triton
+
+            return encode_e8p_16bit_triton(x8)
+
     orig_shape = x8.shape
     flat = x8.float().reshape(-1, 8)
     n = flat.shape[0]
     top512, pat_par, _, lut_n2 = get_e8p_tables(flat.device)
     key_to_idx = _get_key_to_idx(flat.device)
+    shifts8, bits7 = _get_bit_shifts(flat.device)
     lut_n2_q = 0.25 * lut_n2.unsqueeze(0)  # (1, 512)
 
     # Exact O(8) fast path: unconstrained nearest point in half-integer coset D8 + 1/2*1
@@ -163,17 +185,11 @@ def encode_e8p_16bit(x8: torch.Tensor, chunk_size: int = 8192) -> Tuple[torch.Te
     abs_2q = two_q.abs()
     in_range = (abs_2q <= 7).all(dim=-1)
     k_lanes = ((abs_2q - 1) >> 1).clamp(0, 3)
-    key = torch.zeros((n,), dtype=torch.int64, device=flat.device)
-    for j in range(8):
-        key = key | (k_lanes[:, j] << (2 * j))
+    key = (k_lanes * shifts8).sum(dim=-1)
     idx_fast = key_to_idx[key].to(torch.int64)
     idx_fast = torch.where(in_range, idx_fast, torch.full_like(idx_fast, -1))
 
-    sgn7 = torch.zeros((n,), dtype=torch.int64, device=flat.device)
-    neg_i = (two_q < 0).to(torch.int64)
-    for j in range(7):
-        sgn7 = sgn7 | (neg_i[:, j] << j)
-
+    sgn7 = ((two_q[:, :7] < 0).to(torch.int64) * bits7).sum(dim=-1)
     codes_out = idx_fast | (sgn7 << 9)
     q_out = q_fast
 
@@ -202,11 +218,7 @@ def encode_e8p_16bit(x8: torch.Tensor, chunk_size: int = 8192) -> Tuple[torch.Te
             flip_mask.scatter_(1, mj_sel, nf_sel.unsqueeze(1))
             sn_final = sn ^ flip_mask
 
-            ms7 = torch.zeros((i1 - i0,), dtype=torch.int64, device=flat.device)
-            sn_i = sn_final.to(torch.int64)
-            for j in range(7):
-                ms7 = ms7 | (sn_i[:, j] << j)
-
+            ms7 = (sn_final[:, :7].to(torch.int64) * bits7).sum(dim=-1)
             codes_out.index_copy_(0, pos, idx | (ms7 << 9))
             q_out.index_copy_(0, pos, 0.5 * torch.where(sn_final, -p_sel, p_sel))
 

@@ -57,11 +57,22 @@ def rotate_hessian(
     return h_rot, pad
 
 
+def _preinvert_block8_diag(r_mat: torch.Tensor) -> torch.Tensor:
+    """Batch-invert all K/8 diagonal 8x8 upper-triangular blocks of R in one GPU call."""
+    k8 = r_mat.shape[0] // 8
+    idx = torch.arange(k8, device=r_mat.device)
+    r_diag = r_mat.view(k8, 8, k8, 8)[idx, :, idx, :]
+    eye8 = torch.eye(8, dtype=r_mat.dtype, device=r_mat.device).expand(k8, 8, 8)
+    return torch.linalg.solve_triangular(r_diag, eye8, upper=True)
+
+
 def compute_gptq_cholesky(h_rot: torch.Tensor, damp: float = 0.01) -> torch.Tensor:
     """Compute upper-triangular R such that R^T R = (H_rot + lambda * I)^{-1}."""
     orig_dev = h_rot.device
     # MPS lacks aten::cholesky_inverse; compute exact Cholesky on CPU when called on MPS
     hf = h_rot.float().cpu() if orig_dev.type == "mps" else h_rot.float()
+    if not torch.isfinite(hf).all():
+        hf = torch.nan_to_num(hf, nan=0.0, posinf=0.0, neginf=0.0)
     k = int(hf.shape[0])
     diag_mean = hf.diagonal().mean().clamp_min(1e-8)
     eye = torch.eye(k, dtype=torch.float32, device=hf.device)
@@ -71,8 +82,10 @@ def compute_gptq_cholesky(h_rot: torch.Tensor, damp: float = 0.01) -> torch.Tens
         hf = hf.clone()
         hf[dead, dead] = diag_mean
 
-    last_info = 0
-    for d in (damp, 0.05, 0.1, 0.25, 0.5, 1.0):
+    damp_schedule = tuple(sorted({float(damp), 0.05, 0.1, 0.25, 0.5, 1.0}))
+    for d in damp_schedule:
+        if d < damp - 1e-12:
+            continue
         hd = hf + (d * diag_mean) * eye
         l_mat, info = torch.linalg.cholesky_ex(hd)
         if int(info.item()) == 0:
@@ -81,9 +94,6 @@ def compute_gptq_cholesky(h_rot: torch.Tensor, damp: float = 0.01) -> torch.Tens
             l_inv, info2 = torch.linalg.cholesky_ex(h_inv)
             if int(info2.item()) == 0:
                 return l_inv.transpose(0, 1).contiguous().to(orig_dev)
-            last_info = int(info2.item())
-        else:
-            last_info = int(info.item())
 
     # Guaranteed safe fallback: diagonal inverse Cholesky
     inv_sqrt = (hf.diagonal().clamp_min(1e-8) + max(damp, 0.01) * diag_mean).rsqrt()
@@ -165,14 +175,20 @@ def pack_e8p_gptq_weight(
     aux_t = torch.empty((k8, n), dtype=torch.uint8, device=dev) if bits == 3 else None
     scales_t = torch.empty((n_groups, n), dtype=torch.float16, device=dev)
 
+    r_diag_inv = _preinvert_block8_diag(r_mat)
+
     # Track exact Hessian-weighted loss proxy (diag(H_rot) * err^2 or full trace)
     q_gptq_full = torch.empty_like(w_rot)
     for g_idx in range(n_groups):
         g0 = g_idx * group_size
         g1 = g0 + group_size
         w_g = w_rot[:, g0:g1].clone()
-        s_g = _select_group_scale(w_g, bits=bits, refine_scale=refine_scale)
-        scales_t[g_idx] = (1.0 / s_g).squeeze(-1).to(torch.float16)
+        s_g_raw = _select_group_scale(w_g, bits=bits, refine_scale=refine_scale)
+        deq_fp16 = (1.0 / s_g_raw).to(torch.float16)
+        scales_t[g_idx] = deq_fp16.squeeze(-1)
+        # Snap error feedback to the exact stored FP16 dequant scale used at inference
+        deq_g = deq_fp16.float().clamp_min(1e-7)
+        s_g = 1.0 / deq_g
 
         e_group = torch.empty((n, group_size), dtype=torch.float32, device=dev)
         for b in range(blocks_per_group):
@@ -184,7 +200,7 @@ def pack_e8p_gptq_weight(
 
             w_blk = w_g[:, lb0:lb1]
             c1_b, c2_b, q_b = _encode_e8p_bits(w_blk * s_g, bits)
-            q_blk = q_b / s_g
+            q_blk = q_b * deq_g
             q_gptq_full[:, j0:j1] = q_blk
 
             if bits in (2, 3):
@@ -195,8 +211,7 @@ def pack_e8p_gptq_weight(
                 primary_t[blk8] = c1_b.to(torch.int32)
 
             err = w_blk - q_blk
-            r_bb = r_mat[j0:j1, j0:j1]
-            e_b = torch.linalg.solve_triangular(r_bb, err, upper=True, left=False)
+            e_b = err @ r_diag_inv[blk8]
             e_group[:, lb0:lb1] = e_b
 
             if lb1 < group_size:
@@ -289,14 +304,17 @@ def pack_e8s_gptq_weight(
     blocks_per_group = group_size // 8
     codes_t = torch.empty((k8, n), dtype=torch.int32, device=dev)
     scales_t = torch.empty((n_groups, n), dtype=torch.float16, device=dev)
+    r_diag_inv = _preinvert_block8_diag(r_mat)
     q_gptq_full = torch.empty_like(w_rot)
 
     for g_idx in range(n_groups):
         g0 = g_idx * group_size
         g1 = g0 + group_size
         w_g = w_rot[:, g0:g1].clone()
-        sc_g = _select_e8s_group_scale(w_g, bits=b, refine_scale=refine_scale)
-        scales_t[g_idx] = sc_g.squeeze(-1).to(torch.float16)
+        sc_g_raw = _select_e8s_group_scale(w_g, bits=b, refine_scale=refine_scale)
+        sc_fp16 = sc_g_raw.to(torch.float16)
+        scales_t[g_idx] = sc_fp16.squeeze(-1)
+        sc_g = sc_fp16.float().clamp_min(1e-7)
 
         e_group = torch.empty((n, group_size), dtype=torch.float32, device=dev)
         for blk in range(blocks_per_group):
@@ -313,8 +331,7 @@ def pack_e8s_gptq_weight(
             codes_t[blk8] = c_b
 
             err = w_blk - q_blk
-            r_bb = r_mat[j0:j1, j0:j1]
-            e_b = torch.linalg.solve_triangular(r_bb, err, upper=True, left=False)
+            e_b = err @ r_diag_inv[blk8]
             e_group[:, lb0:lb1] = e_b
 
             if lb1 < group_size:
@@ -369,6 +386,7 @@ def quantize_weight_gptq_control(
 
     n_groups = k_pad // group_size
     blocks_per_group = group_size // 8
+    r_diag_inv = _preinvert_block8_diag(r_mat)
     q_gptq_full = torch.empty_like(w_rot)
 
     def _q_blk(w_blk: torch.Tensor, rms_g: torch.Tensor) -> torch.Tensor:
@@ -400,7 +418,7 @@ def quantize_weight_gptq_control(
             q_blk = _q_blk(w_blk, rms_g)
             q_gptq_full[:, j0:j1] = q_blk
             err = w_blk - q_blk
-            e_b = torch.linalg.solve_triangular(r_mat[j0:j1, j0:j1], err, upper=True, left=False)
+            e_b = err @ r_diag_inv[j0 // 8]
             e_group[:, lb0:lb1] = e_b
             if lb1 < group_size:
                 w_g[:, lb1:].addmm_(e_b, r_mat[j0:j1, j1:g1], beta=1.0, alpha=-1.0)
@@ -537,6 +555,7 @@ def calibrate_and_pack_model_e8p_gptq(
     codec: str = "e8p",
     fuse_projections: bool = False,
     offload_packed_during_calib: bool = False,
+    auto_damp: bool = True,
 ) -> Dict[str, Any]:
     """Sequentially calibrate and pack all eligible decoder nn.Linear layers via Block-8 GPTQ + E8P.
 
@@ -632,6 +651,8 @@ def calibrate_and_pack_model_e8p_gptq(
     n_layers_quant = 0
     sum_err_rtn = 0.0
     sum_err_gptq = 0.0
+    nonfinite_tokens_skipped = 0
+    max_effective_damp = float(damp)
 
     for l_idx in range(len(layers)):
         t_layer = time.perf_counter()
@@ -675,6 +696,14 @@ def calibrate_and_pack_model_e8p_gptq(
                     return
                 seen_this_pass.add(key)
                 xf = x.detach().reshape(-1, x.shape[-1]).float()
+                finite_rows = torch.isfinite(xf).all(dim=-1)
+                if not bool(finite_rows.all().item()):
+                    nonlocal nonfinite_tokens_skipped
+                    bad_n = int((~finite_rows).sum().item())
+                    nonfinite_tokens_skipped += bad_n
+                    xf = xf[finite_rows]
+                    if xf.shape[0] == 0:
+                        return
                 n_tok = int(xf.shape[0])
                 gram = xf.transpose(0, 1) @ xf
                 prev = hess_by_key.get(key)
@@ -717,11 +746,20 @@ def calibrate_and_pack_model_e8p_gptq(
             h_raw = hess_by_key[h_key] if (h_key is not None and h_key in hess_by_key) else torch.eye(
                 sub_mod.in_features, dtype=torch.float32, device=work_dev
             )
+            eff_damp = float(damp)
+            if auto_damp and h_key is not None and h_key in count_by_key:
+                tk_ratio = float(count_by_key[h_key]) / max(float(sub_mod.in_features), 1.0)
+                if tk_ratio < 2.0:
+                    eff_damp = max(eff_damp, 0.10)
+                elif tk_ratio < 4.0:
+                    eff_damp = max(eff_damp, 0.05)
+            if eff_damp > max_effective_damp:
+                max_effective_damp = eff_damp
             if h_key is not None:
                 g_seed = shared_group_seed.setdefault(h_key, seed + global_idx_map.get(full_name, l_idx * 16))
                 if h_key not in shared_h_rot_r:
                     h_rot_c, h_pad_c = rotate_hessian(h_raw.to(device=work_dev), group_size=group_size, seed=g_seed)
-                    r_mat_c = compute_gptq_cholesky(h_rot_c, damp=damp)
+                    r_mat_c = compute_gptq_cholesky(h_rot_c, damp=eff_damp)
                     shared_h_rot_r[h_key] = (h_rot_c, r_mat_c, h_pad_c)
                 pre_hr = shared_h_rot_r[h_key]
             else:
@@ -735,7 +773,7 @@ def calibrate_and_pack_model_e8p_gptq(
                     bits=int(bits),
                     group_size=group_size,
                     seed=g_seed,
-                    damp=damp,
+                    damp=eff_damp,
                     refine_scale=refine_scale,
                     target_device=work_dev,
                     precomputed_h_rot_r=pre_hr,
@@ -749,7 +787,7 @@ def calibrate_and_pack_model_e8p_gptq(
                     bits=float(bits),
                     group_size=group_size,
                     seed=g_seed,
-                    damp=damp,
+                    damp=eff_damp,
                     refine_scale=refine_scale,
                     target_device=work_dev,
                     precomputed_h_rot_r=pre_hr,
@@ -764,7 +802,7 @@ def calibrate_and_pack_model_e8p_gptq(
                     bits=float(bits),
                     group_size=group_size,
                     seed=g_seed,
-                    damp=damp,
+                    damp=eff_damp,
                     precomputed_h_rot_r=pre_hr,
                 )
                 sub_mod.weight.data.copy_(w_hat.to(sub_mod.weight.dtype))
@@ -841,6 +879,8 @@ def calibrate_and_pack_model_e8p_gptq(
         "compression_ratio": round(fp16_bytes / max(packed_bytes, 1), 3),
         "effective_bpp": round(8.0 * packed_bytes / max(n_params, 1), 3),
         "h_err_reduction_pct": round(total_red, 2),
+        "max_effective_damp": round(max_effective_damp, 4),
+        "nonfinite_tokens_skipped": int(nonfinite_tokens_skipped),
         "elapsed_sec": round(time.perf_counter() - t_total, 2),
     }
     out_summary.update(fusion_stats)

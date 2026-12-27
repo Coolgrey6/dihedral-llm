@@ -207,3 +207,27 @@ def test_pillar2b_fused_zero_materialization_kv_attention_parity(bits, gqa_group
 
     max_err = (out_fused.float() - out_ref.float()).abs().max().item()
     assert max_err < 3e-3, f"Fused KV attention mismatch (bits={bits}, gqa={gqa_group}, center={center}): max_err={max_err}"
+
+
+def test_packed_kv_cache_accepts_transformers_v5_kwargs():
+    """PackedE8KVCache.update must accept extra kwargs (e.g. transformers 5.x `kwargs=...`)."""
+    cache = PackedE8KVCache(bits=2, k_group_size=16, sink_tokens=4)
+    k = torch.randn(1, 2, 20, 64, dtype=torch.float16)
+    v = torch.randn(1, 2, 20, 64, dtype=torch.float16)
+    k_out, v_out = cache.update(k, v, layer_idx=0, kwargs={"use_cache": True})
+    assert k_out.shape == k.shape and v_out.shape == v.shape
+    assert cache.get_seq_length(0) == 20
+
+
+def test_gptq_bfloat16_auto_damp_and_finite_outputs():
+    """Block-8 GPTQ must run cleanly in bfloat16 and raise effective damping when T/K < 2."""
+    calib = [torch.randint(0, 256, (1, 24)) for _ in range(4)]  # 96 tokens vs K=256 (T/K=0.375)
+    m_bf16 = _tiny_qwen2(seed=13).to(torch.bfloat16)
+    stats = calibrate_and_pack_model_e8p_gptq(
+        m_bf16, calib, bits=4, group_size=64, damp=0.01, codec="e8p", fuse_projections=True, verbose=False, auto_damp=True
+    )
+    assert stats["max_effective_damp"] >= 0.10
+    assert stats["nonfinite_tokens_skipped"] == 0
+    with torch.no_grad():
+        logits = m_bf16(input_ids=calib[0]).logits
+    assert logits.dtype == torch.bfloat16 and torch.isfinite(logits).all()

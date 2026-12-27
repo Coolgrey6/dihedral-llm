@@ -62,6 +62,7 @@ from .e8p_triton import (
     e8p_dequant_t_triton,
     e8p_dequant_triton,
     e8p_gemv_triton,
+    encode_e8p_16bit_triton,
 )
 from .e8s_codec import (
     E8S_15B_STEP,
@@ -109,6 +110,7 @@ __all__ = [
     "encode_e8_root_8bit",
     "encode_e8_voronoi_codes",
     "encode_e8p_16bit",
+    "encode_e8p_16bit_triton",
     "encode_e8s_codes",
     "extract_submodules",
     "fuse_packed_transformer_projections",

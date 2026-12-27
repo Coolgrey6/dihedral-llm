@@ -83,12 +83,60 @@ def _clear_cuda() -> None:
                 torch.cuda.reset_peak_memory_stats()
 
 
-def _load_wikitext_chunks(tokenizer, split: str, n_chunks: int, seq_len: int) -> List[torch.Tensor]:
+def _load_wikitext_chunks(
+    tokenizer, split: str, n_chunks: int, seq_len: int, prepend_bos: bool = False
+) -> List[torch.Tensor]:
     ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split=split)
     text = "\n\n".join(t for t in ds["text"] if t)
-    ids = tokenizer(text, return_tensors="pt")["input_ids"][0]
-    n_avail = min(n_chunks, ids.numel() // seq_len)
-    return [ids[i * seq_len : (i + 1) * seq_len].unsqueeze(0) for i in range(n_avail)]
+    ids = tokenizer(text, return_tensors="pt", add_special_tokens=not prepend_bos)["input_ids"][0]
+    bos_id = getattr(tokenizer, "bos_token_id", None) if prepend_bos else None
+    step = (seq_len - 1) if bos_id is not None else seq_len
+    n_avail = min(n_chunks, ids.numel() // step)
+    chunks: List[torch.Tensor] = []
+    for i in range(n_avail):
+        sl = ids[i * step : (i + 1) * step]
+        if bos_id is not None:
+            sl = torch.cat([torch.tensor([bos_id], dtype=sl.dtype), sl], dim=0)
+        chunks.append(sl.unsqueeze(0))
+    return chunks
+
+
+def _load_calib_chunks(
+    tokenizer, dataset_name: str, n_chunks: int, seq_len: int, prepend_bos: bool = True
+) -> List[torch.Tensor]:
+    """Load calibration chunks from WikiText-2, streaming C4, or a 50/50 mix (with BOS for Llama-3 sinks)."""
+    if dataset_name == "wikitext2":
+        return _load_wikitext_chunks(tokenizer, "train", n_chunks=n_chunks, seq_len=seq_len, prepend_bos=prepend_bos)
+
+    bos_id = getattr(tokenizer, "bos_token_id", None) if prepend_bos else None
+    need_c4 = n_chunks if dataset_name == "c4" else (n_chunks // 2)
+    need_wt = n_chunks - need_c4
+    c4_chunks: List[torch.Tensor] = []
+    try:
+        ds = load_dataset("allenai/c4", "en", split="train", streaming=True)
+        buf: List[int] = []
+        step = (seq_len - 1) if bos_id is not None else seq_len
+        for row in ds:
+            txt = row.get("text", "")
+            if len(txt) < 200:
+                continue
+            buf.extend(tokenizer.encode(txt, add_special_tokens=False))
+            while len(buf) >= step and len(c4_chunks) < need_c4:
+                toks = ([bos_id] + buf[:step]) if bos_id is not None else buf[:step]
+                buf = buf[step:]
+                c4_chunks.append(torch.tensor(toks, dtype=torch.long).unsqueeze(0))
+            if len(c4_chunks) >= need_c4:
+                break
+    except Exception as exc:
+        print(f"Warning: C4 streaming unavailable ({exc}); falling back to WikiText-2 train.", flush=True)
+        return _load_wikitext_chunks(tokenizer, "train", n_chunks=n_chunks, seq_len=seq_len, prepend_bos=prepend_bos)
+
+    if need_wt > 0:
+        wt_chunks = _load_wikitext_chunks(
+            tokenizer, "train", n_chunks=need_wt, seq_len=seq_len, prepend_bos=prepend_bos
+        )
+        return c4_chunks + wt_chunks
+    return c4_chunks
 
 
 @torch.no_grad()
@@ -358,16 +406,39 @@ python3 scripts/dihedral_serve.py \\
     (save_dir / "README.md").write_text(card, encoding="utf-8")
 
 
+def _resolve_model_dtype(dtype_arg: str, cfg: Any, device: torch.device) -> torch.dtype:
+    """Pick native BF16 on Ampere+ GPUs (prevents Llama-3 70B FP16 activation overflow)."""
+    if dtype_arg == "bf16":
+        return torch.bfloat16
+    if dtype_arg == "fp16":
+        return torch.float16
+    # auto: prefer bfloat16 on Ampere+ CUDA (cc >= 8.0) when model declares bfloat16
+    cfg_dt = getattr(cfg, "torch_dtype", None) or getattr(cfg, "dtype", None)
+    wants_bf16 = cfg_dt in (torch.bfloat16, "bfloat16")
+    if device.type == "cuda":
+        cc_major = torch.cuda.get_device_capability(device)[0]
+        if cc_major >= 8 and wants_bf16:
+            return torch.bfloat16
+        return torch.float16
+    return torch.bfloat16 if wants_bf16 else torch.float16
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Turnkey 70B / 32B Production A100/H100 Benchmark & GPTQ Packing Suite.")
     parser.add_argument("--model", type=str, default="meta-llama/Llama-3.3-70B-Instruct")
     parser.add_argument("--bits", type=int, nargs="+", default=[4, 3])
-    parser.add_argument("--n-calib", type=int, default=64)
+    parser.add_argument("--n-calib", type=int, default=128)
     parser.add_argument("--n-eval", type=int, default=32)
-    parser.add_argument("--seq-len", type=int, default=512)
+    parser.add_argument("--seq-len", type=int, default=1024, help="Calibration chunk length")
+    parser.add_argument("--eval-seq-len", type=int, default=512, help="WikiText-2 test eval chunk length (512 matches Pass 3-6 baselines)")
+    parser.add_argument("--calib-dataset", type=str, choices=("mixed", "c4", "wikitext2"), default="mixed", help="Calibration corpus: 50/50 C4+WikiText-2 (default), c4, or wikitext2")
+    parser.add_argument("--damp", type=float, default=0.01)
+    parser.add_argument("--no-auto-damp", action="store_true", help="Disable T/K-aware adaptive Hessian damping")
+    parser.add_argument("--dtype", type=str, choices=("auto", "bf16", "fp16"), default="auto")
+    parser.add_argument("--rtn-check", action="store_true", help="Also evaluate fast E8P RTN (zero-calib) before GPTQ for sanity verification")
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 4, 8])
     parser.add_argument("--gen-tokens", type=int, default=128)
-    parser.add_argument("--skip-fp16", action="store_true", help="Skip FP16 end-to-end (e.g. when GPU VRAM < model FP16 size)")
+    parser.add_argument("--skip-fp16", action="store_true", help="Skip baseline (e.g. when GPU VRAM < model BF16/FP16 size)")
     parser.add_argument("--skip-micro", action="store_true")
     parser.add_argument("--save-dir", type=str, default="", help="Optional dir to save pre-packed e8p_{b}b_gptq bundles")
     parser.add_argument("--upload-repo", type=str, default="", help="Optional HF repo ID to upload saved bundles")
@@ -386,13 +457,15 @@ def main() -> None:
     sm_count = torch.cuda.get_device_properties(0).multi_processor_count if torch.cuda.is_available() else 0
 
     cfg = AutoConfig.from_pretrained(args.model)
+    model_dtype = _resolve_model_dtype(args.dtype, cfg, device)
+    base_label = "bf16" if model_dtype == torch.bfloat16 else "fp16"
     hidden_size = int(cfg.hidden_size)
     intermediate_size = int(cfg.intermediate_size)
     n_heads = int(cfg.num_attention_heads)
     n_kv_heads = int(getattr(cfg, "num_key_value_heads", n_heads))
     head_dim = hidden_size // n_heads
     n_layers = int(cfg.num_hidden_layers)
-    # Estimate FP16 model size in GB cleanly to pick single-GPU vs device_map="auto" vs skip
+    # Estimate FP16/BF16 model size in GB cleanly to pick single-GPU vs device_map="auto" vs skip
     est_fp16_gb = (
         (n_layers * (2 * hidden_size * hidden_size + 2 * hidden_size * n_kv_heads * head_dim + 3 * hidden_size * intermediate_size)
          + 2 * int(cfg.vocab_size) * hidden_size) * 2.0 / (1024.0 ** 3)
@@ -400,13 +473,20 @@ def main() -> None:
 
     print(
         f"=== Pass 6 Production Suite | {args.model} ({n_layers}L, H={hidden_size}, FFN={intermediate_size}, "
-        f"GQA={n_heads}/{n_kv_heads}, est_fp16={est_fp16_gb:.1f} GB) | "
+        f"GQA={n_heads}/{n_kv_heads}, dtype={base_label}, calib={args.n_calib}x{args.seq_len}, est={est_fp16_gb:.1f} GB) | "
         f"{n_gpus}x {gpu_name} ({total_vram_gb:.1f} GB total, {sm_count} SMs/GPU, triton={triton_available()}) ===",
         flush=True,
     )
 
     payload: Dict[str, Any] = {
         "model": args.model,
+        "dtype": base_label,
+        "calib_dataset": args.calib_dataset,
+        "n_calib": int(args.n_calib),
+        "seq_len": int(args.seq_len),
+        "eval_seq_len": int(args.eval_seq_len),
+        "damp": float(args.damp),
+        "auto_damp": not bool(args.no_auto_damp),
         "gpu_name": gpu_name,
         "gpu_count": n_gpus,
         "per_gpu_vram_gb": round(per_gpu_vram_gb, 2),
@@ -436,8 +516,10 @@ def main() -> None:
     tok = AutoTokenizer.from_pretrained(args.model)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    calib_chunks = _load_wikitext_chunks(tok, "train", n_chunks=args.n_calib, seq_len=args.seq_len)
-    eval_chunks = _load_wikitext_chunks(tok, "test", n_chunks=args.n_eval, seq_len=args.seq_len)
+    calib_chunks = _load_calib_chunks(
+        tok, args.calib_dataset, n_chunks=args.n_calib, seq_len=args.seq_len, prepend_bos=True
+    )
+    eval_chunks = _load_wikitext_chunks(tok, "test", n_chunks=args.n_eval, seq_len=args.eval_seq_len, prepend_bos=False)
 
     print(f"\n## End-to-End Receipts ({args.model}, {n_gpus}x {gpu_name})")
     print("| Variant | GPUs | Batch | VRAM | WikiText-2 PPL | Throughput | Power | J/tok | Wh/1K |")
@@ -445,35 +527,73 @@ def main() -> None:
 
     e2e_rows: List[Dict[str, Any]] = []
     payload["end_to_end"] = e2e_rows
-    # 1) FP16 baseline (automatically spans 2x GPUs via device_map="auto" for 70B when needed!)
+    # 1) Unquantized baseline (automatically spans 2x GPUs via device_map="auto" for 70B when needed!)
     if not args.skip_fp16 and total_vram_gb >= (est_fp16_gb + 4.0):
         _clear_cuda()
         if per_gpu_vram_gb >= (est_fp16_gb + 4.0):
             model = AutoModelForCausalLM.from_pretrained(
-                args.model, dtype=torch.float16, low_cpu_mem_usage=True
+                args.model, dtype=model_dtype, low_cpu_mem_usage=True
             ).to(device).eval()
         else:
             model = AutoModelForCausalLM.from_pretrained(
-                args.model, dtype=torch.float16, device_map="auto", low_cpu_mem_usage=True
+                args.model, dtype=model_dtype, device_map="auto", low_cpu_mem_usage=True
             ).eval()
         e2e_rows.append(
-            _measure_end_to_end(model, tok, "fp16", device, eval_chunks, args.batch_sizes, args.gen_tokens)
+            _measure_end_to_end(model, tok, base_label, device, eval_chunks, args.batch_sizes, args.gen_tokens)
         )
         _flush_json()
         del model
         _clear_cuda()
     elif not args.skip_fp16:
         print(
-            f"Skipping FP16 baseline (model needs ~{est_fp16_gb:.1f} GB VRAM; detected {total_vram_gb:.1f} GB total).",
+            f"Skipping {base_label} baseline (model needs ~{est_fp16_gb:.1f} GB VRAM; detected {total_vram_gb:.1f} GB total).",
             flush=True,
         )
 
-    # 2) Block-8 GPTQ-E8P (4-bit, 3-bit, 2-bit) -> save fuseable -> fuse QKV+MLP -> measure!
+    # 2) Block-8 GPTQ-E8P (4-bit, 3-bit, 2-bit) -> save fuseable -> fuse QKV+MLP -> measure -> incremental upload!
+    done_bits: List[int] = []
+    hf_api = None
+    if args.upload_repo and args.save_dir:
+        from huggingface_hub import HfApi
+
+        hf_api = HfApi()
+        hf_api.create_repo(repo_id=args.upload_repo, repo_type="model", private=not args.public, exist_ok=True)
+
     for b in args.bits:
+        if args.rtn_check:
+            from dihedral_llm.quant import pack_model_linear_weights
+
+            _clear_cuda()
+            print(f"\n=== Sanity Check: {args.model} ({base_label}) -> E8P {b}-bit RTN (zero-calib) ===", flush=True)
+            model_rtn = AutoModelForCausalLM.from_pretrained(
+                args.model, dtype=model_dtype, low_cpu_mem_usage=True
+            ).eval()
+            rtn_stats = pack_model_linear_weights(
+                model_rtn,
+                bits=b,
+                group_size=64,
+                seed=42,
+                refine_scale=True,
+                codec="e8p",
+                target_device=device,
+                verbose=True,
+                fuse_projections=True,
+            )
+            _clear_cuda()
+            rtn_ppl = _eval_ppl(model_rtn, eval_chunks, next(model_rtn.parameters()).device)
+            print(f"  RTN E8P {b}b ({base_label}) WikiText-2 PPL = {rtn_ppl:.4f} | stats={rtn_stats}", flush=True)
+            payload.setdefault("rtn_checks", {})[f"e8p_{b}b_rtn"] = {
+                "wikitext2_ppl": round(rtn_ppl, 4),
+                "stats": rtn_stats,
+            }
+            _flush_json()
+            del model_rtn
+            _clear_cuda()
+
         _clear_cuda()
-        print(f"\n=== Calibrating {args.model} -> Block-8 GPTQ-E8P {b}-bit (offload=True) ===", flush=True)
+        print(f"\n=== Calibrating {args.model} ({base_label}, {args.calib_dataset}) -> Block-8 GPTQ-E8P {b}-bit (offload=True) ===", flush=True)
         model = AutoModelForCausalLM.from_pretrained(
-            args.model, dtype=torch.float16, low_cpu_mem_usage=True
+            args.model, dtype=model_dtype, low_cpu_mem_usage=True
         ).eval()
         gptq_stats = calibrate_and_pack_model_e8p_gptq(
             model,
@@ -481,13 +601,14 @@ def main() -> None:
             bits=b,
             group_size=64,
             seed=42,
-            damp=0.01,
+            damp=args.damp,
             refine_scale=True,
             target_device=device,
             verbose=True,
             codec="e8p",
             fuse_projections=False,
             offload_packed_during_calib=True,
+            auto_damp=not args.no_auto_damp,
         )
 
         # Save unfused (with shared sibling seeds!) BEFORE fusion so HF Arena / dihedral_serve can fuse zero-copy
@@ -496,7 +617,16 @@ def main() -> None:
             manifest = save_packed_e8_layers(
                 model,
                 str(sub_dir),
-                metadata={"base_model": args.model, "bits": b, "group_size": 64, "gptq": True, "stats": gptq_stats},
+                metadata={
+                    "base_model": args.model,
+                    "dtype": base_label,
+                    "bits": b,
+                    "group_size": 64,
+                    "gptq": True,
+                    "n_calib": args.n_calib,
+                    "seq_len": args.seq_len,
+                    "stats": gptq_stats,
+                },
             )
             print(f"  Saved {manifest['n_layers']} layers ({manifest['total_mb']} MB) to {sub_dir}", flush=True)
 
@@ -509,41 +639,36 @@ def main() -> None:
         res["gptq_stats"] = gptq_stats
         res["fusion_stats"] = fstats
         e2e_rows.append(res)
+        done_bits.append(b)
         _flush_json()
         del model
         _clear_cuda()
 
+        if args.save_dir:
+            save_root = Path(args.save_dir)
+            save_root.mkdir(parents=True, exist_ok=True)
+            (save_root / out_path.name).write_text(out_path.read_text(encoding="utf-8"), encoding="utf-8")
+            _write_hf_model_card(
+                save_root,
+                base_model=args.model,
+                repo_id=args.upload_repo,
+                bits_list=done_bits,
+                e2e_rows=e2e_rows,
+                gpu_name=gpu_name,
+                donate_url=args.donate_url,
+            )
+            print(f"Wrote license-compliant model card + JSON receipt to {save_root}", flush=True)
+            if hf_api is not None and args.upload_repo:
+                print(f"Uploading {done_bits}b bundle -> https://huggingface.co/{args.upload_repo}...", flush=True)
+                hf_api.upload_folder(
+                    folder_path=str(save_root),
+                    repo_id=args.upload_repo,
+                    repo_type="model",
+                    commit_message=f"Upload Block-8 GPTQ-E8P ({done_bits}b, {base_label}) fused-compatible layers for {args.model}",
+                )
+                print(f"Upload after {b}-bit complete!", flush=True)
+
     print(f"\nSaved complete production receipts to {out_path}", flush=True)
-
-    if args.save_dir:
-        save_root = Path(args.save_dir)
-        save_root.mkdir(parents=True, exist_ok=True)
-        # Copy the benchmark JSON receipt directly into save_dir so HF upload backs it up automatically!
-        (save_root / out_path.name).write_text(out_path.read_text(encoding="utf-8"), encoding="utf-8")
-        _write_hf_model_card(
-            save_root,
-            base_model=args.model,
-            repo_id=args.upload_repo,
-            bits_list=args.bits,
-            e2e_rows=e2e_rows,
-            gpu_name=gpu_name,
-            donate_url=args.donate_url,
-        )
-        print(f"Wrote license-compliant model card + JSON receipt to {save_root}", flush=True)
-
-    if args.upload_repo and args.save_dir:
-        from huggingface_hub import HfApi
-
-        api = HfApi()
-        api.create_repo(repo_id=args.upload_repo, repo_type="model", private=not args.public, exist_ok=True)
-        print(f"Uploading {args.save_dir} -> https://huggingface.co/{args.upload_repo}...", flush=True)
-        api.upload_folder(
-            folder_path=args.save_dir,
-            repo_id=args.upload_repo,
-            repo_type="model",
-            commit_message=f"Upload Block-8 GPTQ-E8P ({args.bits}b) fused-compatible layers for {args.model}",
-        )
-        print("Upload complete!", flush=True)
 
 
 if __name__ == "__main__":
