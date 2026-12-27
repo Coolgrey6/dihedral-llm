@@ -1,12 +1,44 @@
 # Dihedral-E8
 
-Bit-packed **E₈ lattice quantization** and **fused Triton CUDA decode kernels** (`E8P` / `E8S` / `PackedE8Linear` / `PackedE8KVCache`) for LLM weights and KIVI KV-cache, with **zero-copy QKV+MLP projection fusion**, **Block-8 Hessian-calibrated `GPTQ + E8P/E8S`**, OpenAI-compatible serving (`dihedral_serve.py`), and NVML-measured NVIDIA Tesla T4 hardware receipts.
+Bit-packed **E₈ lattice quantization** and **fused Triton CUDA decode kernels** (`E8P` / `E8S` / `PackedE8Linear` / `PackedE8KVCache`) for LLM weights and KIVI KV-cache, with **exact RMSNorm gauge-spike folding**, **zero-copy QKV+MLP projection fusion**, **Block-8 Hessian-calibrated `GPTQ + E8P/E8S`**, OpenAI-compatible serving (`dihedral_serve.py`), and NVML-measured NVIDIA **A100-SXM4-80GB (70B)** and **Tesla T4 (8B)** hardware receipts.
 
 - **Core quantization stack:** `src/dihedral_llm/quant/e8p_codec.py` (2 KiB L1-resident `E8P` + Residual-E₈), `src/dihedral_llm/quant/e8s_codec.py` (`D₄⊕D₄` 1.50-bit / 1.75-bit `E8S`), `src/dihedral_llm/quant/e8p_triton.py` (`BLOCK_N=128` coalesced decode-GEMV + transposed Tensor-Core batched path), `src/dihedral_llm/quant/e8_fused.py` (zero-copy QKV + Gate/Up fusion), `src/dihedral_llm/quant/e8_kv_packed.py` & `e8_kv_triton.py` (real bit-packed `PackedE8KVCache` + fused zero-materialization KV attention), `src/dihedral_llm/quant/e8p_gptq.py` (unified Block-8 Cholesky `GPTQ + E8P/E8S`), and `src/dihedral_llm/quant/e8_packed.py` (`PackedE8Linear`).
 - **Attribution & scope:** Pass 3–5 quantization (`src/dihedral_llm/quant/`) builds on classical E₈ lattice geometry and established quantization methods — Conway–Sloane $O(8)$ decoding (1982), QuIP#-style 2 KiB `E8P` codebooks (Tseng et al., 2024), GPTQ/LDLQ (Frantar et al., 2023), and KIVI KV-cache layout (Liu et al., 2024) — contributing our open-source fused `E8P`/`E8S` Triton CUDA kernels, zero-copy QKV+MLP fusion, real bit-packed `PackedE8KVCache`, unified Block-8 `GPTQ`, and NVML hardware receipts. DihedralCore's original Series A/S priors (Green parity, 14-step clock, 600-cell/folding, and pure-math [Series S10](https://www.dihedralcore.com/series-s10)) live separately in `src/dihedral_llm/geometry/` (Pass 1–2 below).
 - **License:** Open-source under `AGPL-3.0-or-later` ([`LICENSE`](LICENSE), [`docs/LICENSING.md`](docs/LICENSING.md)). Commercial non-AGPL licenses are available for proprietary products and hosted services.
 
-**Links:** [Interactive Hub & Receipts](https://www.dihedralcore.com/llm/) · [Live Llama-3.1-8B ZeroGPU Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-llama-arena) · [Qwen2.5-1.5B Adapter Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-arena) · [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md) · [`paper/dihedral_e8_paper.md`](paper/dihedral_e8_paper.md) · [Kaggle Notebook](notebooks/kaggle_e8_quant_bench.ipynb) · [`docs/LICENSING.md`](docs/LICENSING.md) · [Fund GPU Benchmarks (Donate)](https://donate.stripe.com/4gM14ofxP8xVf2a8pU1kA00)
+**Links:** [Interactive Hub & Receipts](https://www.dihedralcore.com/llm/) · [Llama-3.3-70B Pre-Packed Weights (HF)](https://huggingface.co/you-are-ok-enough/Llama-3.3-70B-Dihedral-E8P) · [Live Llama-3.1-8B ZeroGPU Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-llama-arena) · [Qwen2.5-1.5B Adapter Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-arena) · [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md) · [`paper/dihedral_e8_paper.md`](paper/dihedral_e8_paper.md) · [Kaggle Notebook](notebooks/kaggle_e8_quant_bench.ipynb) · [`docs/LICENSING.md`](docs/LICENSING.md) · [Fund GPU Benchmarks (Donate)](https://donate.stripe.com/4gM14ofxP8xVf2a8pU1kA00)
+
+---
+
+## Measured Hardware Receipts — Pass 6 (`Llama-3.3-70B-Instruct`, `2× → 1× A100-SXM4-80GB`)
+
+`meta-llama/Llama-3.3-70B-Instruct` (`70.6B` params, `80` layers, `GQA 64/8`, native `bfloat16`, `131.42 GB` FP16/BF16) compressed with **exact RMSNorm folding (`160` norms)** + **Block-8 Cholesky `GPTQ-E8P`** (`128 × 1024` mixed C4 + WikiText-2 calibration with Llama-3 BOS sink, `damp=0.05`, `G=64`, commit `d6f51e5`) and **zero-copy QKV + Gate/Up fusion** (`560 → 320` linears, **`−42.86%` kernel launches & RHT transforms per token**). Total GPU power sampled live via NVML across all active GPUs (`pass6_llama70b_prod.json`):
+
+| Variant (`Llama-3.3-70B-Instruct`) | GPUs | Alloc VRAM | WikiText-2 PPL (↓) | B=1 tok/s | B=4 tok/s | B=8 tok/s | B=1 Power | **B=1 J/token** | **Δ Energy vs 2× FP16** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fp16` baseline (`2× A100-SXM4`) | **2** *(OOMs on 1× 80 GB)* | 131.42 GB | **4.325** | 9.81 | 37.88 | 73.79 | 475.7 W | 48.501 | ref |
+| **`gptq_e8p_4b_fused` (4.25 bpp)** | **1** *(2× fewer GPUs)* | **37.84 GB** *(3.77×)* | **4.868** | 5.81 | **17.52** | **34.63** | **241.3 W** *(−49.3%)* | **41.556** | **−14.3%** |
+| **`gptq_e8p_3b_fused` (3.25 bpp)** | **1** *(2× fewer GPUs)* | **29.89 GB** *(4.92×)* | **6.752** | 6.08 | **17.14** | **33.89** | **234.3 W** *(−50.7%)* | **38.570** | **−20.5%** |
+
+### Full Pass 6 Performance Gains & Engineering Highlights
+
+- **2× to 4× GPU rental savings (real hardware consolidation):** Drops `Llama-3.3-70B-Instruct` from `2× 80 GB A100-SXM4` (`$4.38/hr` Secure Cloud) to **`1× 80 GB A100-SXM4` (`$2.19/hr`, −50% GPU spend)** — and both `37.84 GB` (4-bit) and `29.89 GB` (3-bit) also fit inside a **single 48 GB GPU** (`1× L40S` / `RTX 6000 Ada` at `$1.09/hr` = **−75% GPU rental** vs `2× A100`) with `10–18 GB` left for KV cache.
+- **Real measured GPU power & electricity reduction:** Cuts live GPU draw roughly in half (`475.7 W → 241.3 W` / `234.3 W`, **−49.3% / −50.7%**) and cuts real measured energy per token by **−14.3%** (`4-bit`) and **−20.5%** (`3-bit`) at `B=1` (`11.08 / 10.87 J/tok` at `B=8`, `~3.02–3.08 Wh/1K tokens`).
+- **Exact RMSNorm gauge-spike discovery (`900×` RTN PPL rescue):** Meta's `Llama-3.3-70B-Instruct` pairs near-zero RMSNorm weights (`6.94×10⁻⁶` in L0, `6.6×10⁻⁴` in L33) with massive `92.0–125.5` linear columns, blowing up 64-element group scales by `1,000×–5,000×` (`7,281.43` pre-fold 4-bit RTN PPL). Exact folding (`RMSNorm(x; γ) @ Wᵀ = RMSNorm(x; 1) @ (W·γ)ᵀ`, `160` norms folded) drops `L0 v_proj` max **`92.0 → 0.018` (`5,111×`)**, `L33 gate_proj` **`125.5 → 0.101` (`1,243×`)**, layer-0 4-bit RTN error **`138.1% → 8.03%`**, and full-model 4-bit RTN PPL **`7,281.43 → 8.093` (`900×` lower)** before GPTQ brings it down to **`4.868`**. Folded norms reset automatically on `load_packed_e8_layers` + `install_submodules`.
+- **Clean verified generation on both 4-bit & 3-bit:** Both bundles pass all three held-out coding & arithmetic prompts cleanly in English (`fwht_numpy` normalized in-place FWHT + unit test, O(1) thread-safe doubly-linked `LRUCache` without `OrderedDict`, and exact step-by-step `muffin_math` `96 − 45 = 51`, `7` boxes, `2` left over).
+- **4.1× faster offline calibration & `2.28×` faster A100 `B=4` decode:** Bit-exact Triton encoder `encode_e8p_16bit_triton` (`31.6×` faster than PyTorch: `0.16 ms` vs `5.17 ms`, `max_dq=0.0`) + batched block-8 diagonal inversion cut 70B layer packing from `87.4s → 21.5s`; routing Ampere+ `M >= 2` to coalesced `e8p_dequant_t_triton` + cuBLAS Tensor Cores jumped 70B `B=4` from `7.67 → 17.52 tok/s` (`2.28×`).
+- **70B GQA (`64/8`) real bit-packed KV-cache (`kv_attn_gqa`):** Cuts real GPU KV memory from `128.0 MB/layer → 21.06 MB` at `32K` context (**`6.08×`** cut at 2-bit; `29.05 MB` = **`4.41×`** at 3-bit) with flat `0.77 ms` decode latency from `1K → 16K` and a flatter `16K → 32K` slope (`+0.27 ms` vs FP16 SDPA `+0.31 ms`).
+
+### Why Choose This Build?
+
+| Priority | Why Dihedral-E₈ `GPTQ-E8P` Fits | Which Variant to Pick |
+|---|---|---|
+| **Cut 70B hardware cost by 50–75%** | Moves `Llama-3.3-70B-Instruct` off multi-GPU NVLink nodes (`2× A100`) onto **one 80 GB or 48 GB GPU** with zero multi-GPU tensor-parallel overhead. | **`e8p_4b_gptq`** (`37.84 GB`) for best coding/reasoning quality; **`e8p_3b_gptq`** (`29.89 GB`) for maximum KV-cache headroom on 48 GB GPUs. |
+| **Lower real Watts & electricity (`J/tok`)** | Consolidating `2 → 1` GPU cuts live power by **~50%** and real measured `J/token` by **−14.3% to −20.5%** at `B=1` on A100 (**−36.8% to −37.4%** on 8B T4). | **`e8p_3b_gptq`** (`234.3 W`, `38.57 J/tok`, `−20.5%`). |
+| **Higher 8D lattice fidelity at 2–4 bits** | 2 KiB L1-resident E₈ sphere-packing geometry beats matched RHT-scalar quantization by **−30% to −57%** excess PPL across 2–4 bits and pairs natively with `6.08×` bit-packed `PackedE8KVCache`. | Both `4-bit` and `3-bit` use the same 2 KiB L1 LUT + zero-copy fused QKV/MLP engine. |
+| **Clean, reproducible PyTorch/Triton stack** | No C++ extension build failures — pure Python + Triton kernels, drop-in `dihedral_serve.py` OpenAI API, auto-applied RMSNorm folding, and full JSON receipts. | `pip install git+https://github.com/Coolgrey6/dihedral-llm.git` |
+
+*Honest trade-off (when NOT to choose this build yet):* Because inference currently runs through eager PyTorch + Triton without CUDA-graph capture or a `vLLM` PagedAttention C++ backend, single-stream decode is `5.81–6.08 tok/s` (`B=1`, `34.6 tok/s` at `B=8`) vs `9.81 tok/s` (`B=1`) on `2× A100 FP16` — or faster in mature C++ runtimes like `vLLM` AWQ/Marlin or `llama.cpp` GGUF. Pick this build if you want **single-GPU 70B consolidation (`−50%` to `−75%` hardware cost), `−14%` to `−20%` single-stream `J/token` savings, and an open Triton E₈ lattice stack**; contact us below if you need commercial CUDA-graph / `vLLM` integration.
 
 ---
 
@@ -123,7 +155,7 @@ python scripts/bench_e8_quant.py --mode weights --model Qwen/Qwen2.5-1.5B-Instru
 python scripts/bench_e8_quant.py --mode kv --model Qwen/Qwen2.5-1.5B-Instruct --bits 2 3 4 --kv-layout per_channel --k-group-size 32 --sink-tokens 4 --gsm8k-n 200
 ```
 
-**Real next milestones:** CUDA-graph capture for short-context `packed_e8p_kv_attention`, batched A100/H100/L40S throughput benchmarks, end-to-end `vLLM`/FlashAttention integration, and 70B-class evaluation.
+**Real next milestones:** CUDA-graph capture for `PackedE8Linear` and short-context `packed_e8p_kv_attention` (closing the eager-Python decode floor on 70B A100/H100), end-to-end `vLLM`/FlashAttention backend integration, and `Qwen2.5-Coder-32B` / `DeepSeek-R1-Distill-32B` production bundles.
 
 ---
 

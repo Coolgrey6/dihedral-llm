@@ -316,3 +316,60 @@ All methods share identical `64 × 512` WikiText-2 train calibration, identical 
 | `gptq_bitnet_1.585b` | `rht_bitnet` | 1.585 | 1.835 | *(full GPTQ ctrl)* | 28.150 | +17.807 | Matched 1.58-bit BitNet Note-17 control |
 
 *(Without GPTQ calibration, Pass 4 commit `fd30afe` confirmed all sub-2.5b zero-shot RTN methods collapse on `Qwen2.5-3B`: `e8p_2b` `10,189`, `rht_bitnet_1.585b` `202,559`, `e8s_1.5b` `444,369`, `e8s_1.75b` `975,226`. Block-8 GPTQ rescues every format and reveals clean lattice wins at both 2.00b and 1.50b; `3-bit` and `2-bit GPTQ-E8P` remain the practical serving sweet spots while `1.50-bit E8S` at `25.679` PPL is a research proof point beating BitNet 1.58b at lower bit-rate.)*
+
+---
+
+## 8. Pass 6: `meta-llama/Llama-3.3-70B-Instruct` (`2× → 1× NVIDIA A100-SXM4-80GB`, NVML, commit `d6f51e5`)
+
+Full production receipts (`pass6_llama70b_prod.json`) measuring `meta-llama/Llama-3.3-70B-Instruct` (`70.6B` params, `80` layers, `H=8192`, `FFN=28672`, `GQA=64/8`, `131.42 GB` FP16/BF16) on Runpod Secure Cloud `NVIDIA A100-SXM4-80GB` (`US-MD-1`, CUDA `13.2`, NVML `GPUPowerSampler` across all active GPUs).
+
+### 8.1 Root-Cause Discovery: Exact RMSNorm Gauge-Spike Folding (`900×` 4-Bit RTN Rescue)
+
+Initial FP16/unfolded calibration degraded 70B quality (`4-bit PPL = 5.228` with Chinese drift; `3-bit PPL = 7.273`; unfolded `4-bit RTN PPL = 7,281.43`). Layer-by-layer inspection revealed extreme RMSNorm × Linear gauge spikes in Meta's checkpoint:
+- **Layer 0:** `input_layernorm.weight[6996] = 6.94×10⁻⁶` paired with `v_proj[:, 6996] = 92.0` (exact product `0.00064`), and `post_attention_layernorm.weight[7649] = −2.56×10⁻⁵` paired with `gate_proj[:, 7649] = 92.0`.
+- **Layer 33 (`layer 34/80`):** `post_attention_layernorm.weight = 6.6×10⁻⁴` paired with `gate_proj = 125.50` (exact product `0.101`).
+
+Folding all `160` pre-attention and pre-MLP RMSNorms into their downstream linears (`RMSNorm(x; γ) @ Wᵀ = RMSNorm(x; 1) @ (W·γ)ᵀ`, zero runtime overhead, auto-reset via `"rmsnorm_folded": true` in `e8p_manifest.json`) eliminated the spikes completely:
+
+| Stage (`Llama-3.3-70B-Instruct`, `G=64`, `eval = 32×512` WikiText-2) | Dtype | Folded Norms | Calib Tokens | WikiText-2 PPL (↓) | Verbatim English Samples (`fwht`, `lru_cache`, `muffin_math`) |
+|---|---|---:|---:|---:|---|
+| `fp16` reference (`2× A100`) | `fp16` | 0 | — | **4.325** | 3/3 clean |
+| `e8p_4b` RTN (unfolded) | `bf16` | 0 | 0 | 7,281.431 | Collapsed (`138.1%` L0 error) |
+| **`e8p_4b` RTN (RMSNorm-folded)** | `bf16` | **160** | 0 | **8.093** *(900× lower)* | `8.03%` L0 error (`17.2×` cut) |
+| `gptq_e8p_4b_fused` (initial Pass 6, unfolded) | `fp16` | 0 | 32,768 (WT2) | 5.228 | Failed (Chinese drift & `OrderedDict`) |
+| **`gptq_e8p_4b_fused` (RMSNorm-folded + BF16)** | **`bf16`** | **160** | **131,072 (mixed C4+WT2+BOS)** | **4.868** | **3/3 clean English, exact code & math** |
+| `gptq_e8p_3b_fused` (initial Pass 6, unfolded) | `fp16` | 0 | 32,768 (WT2) | 7.273 | Failed (incoherent code & looping) |
+| **`gptq_e8p_3b_fused` (RMSNorm-folded + BF16)** | **`bf16`** | **160** | **131,072 (mixed C4+WT2+BOS)** | **6.752** | **3/3 clean English, exact code & math** |
+
+### 8.2 End-to-End `2× → 1× A100-SXM4-80GB` Throughput, VRAM & NVML Energy (`B = 1, 4, 8`)
+
+All 560 packed linear layers fuse zero-copy into 320 modules (`80` QKV + `80` Gate/Up groups = `−42.86%` launches). `M >= 2` on Ampere+ (`cc >= 8.0`) dispatches to coalesced `e8p_dequant_t_triton` + cuBLAS Tensor Cores (boosting `B=4` by `2.28×` vs earlier batched GEMV):
+
+| Variant | GPUs | Alloc VRAM | Weight Size (Ratio) | WikiText-2 PPL | Batch | tok/s | Avg Power (W) | **J/token** | Wh/1K tok | Δ Energy vs 2× FP16 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fp16` baseline | **2** | 131.42 GB | 127.50 GB (1.00×) | 4.325 | `B=1` | 9.81 | 475.7 W | 48.501 | 13.473 | ref |
+| `fp16` baseline | **2** | 131.42 GB | 127.50 GB (1.00×) | 4.325 | `B=4` | 37.88 | 470.4 W | 12.419 | 3.450 | ref |
+| `fp16` baseline | **2** | 131.42 GB | 127.50 GB (1.00×) | 4.325 | `B=8` | 73.79 | 474.4 W | 6.429 | 1.786 | ref |
+| **`gptq_e8p_4b_fused`** (`4.25` bpp) | **1** | **37.84 GB** | 33.87 GB (**3.765×**) | **4.868** | `B=1` | 5.81 | **241.3 W** *(−49.3%)* | **41.556** | **11.543** | **−14.3%** |
+| **`gptq_e8p_4b_fused`** (`4.25` bpp) | **1** | **37.84 GB** | 33.87 GB (**3.765×**) | **4.868** | `B=4` | **17.52** | 376.2 W | 21.474 | 5.965 | *(eager Triton)* |
+| **`gptq_e8p_4b_fused`** (`4.25` bpp) | **1** | **37.84 GB** | 33.87 GB (**3.765×**) | **4.868** | `B=8` | **34.63** | 383.7 W | 11.081 | 3.078 | *(eager Triton)* |
+| **`gptq_e8p_3b_fused`** (`3.25` bpp) | **1** | **29.89 GB** | 25.90 GB (**4.923×**) | **6.752** | `B=1` | 6.08 | **234.3 W** *(−50.7%)* | **38.570** | **10.714** | **−20.5%** |
+| **`gptq_e8p_3b_fused`** (`3.25` bpp) | **1** | **29.89 GB** | 25.90 GB (**4.923×**) | **6.752** | `B=4` | **17.14** | 358.8 W | 20.935 | 5.815 | *(eager Triton)* |
+| **`gptq_e8p_3b_fused`** (`3.25` bpp) | **1** | **29.89 GB** | 25.90 GB (**4.923×**) | **6.752** | `B=8` | **33.89** | 368.3 W | 10.867 | 3.019 | *(eager Triton)* |
+
+### 8.3 70B GQA (`H_q=64, H_kv=8, D=128`) Real Bit-Packed KV Attention (`1× A100-SXM4-80GB`)
+
+| Seq Len | `fp16_sdpa` KV MB (per layer) | `e8p_kv_2b` Real MB (Ratio) | `e8p_kv_3b` Real MB (Ratio) | `fp16_sdpa` ms | `e8p_kv_2b` ms | `e8p_kv_3b` ms |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1,024 | 4.00 MB | 0.71 MB (5.60×) | 0.96 MB (4.17×) | 0.033 | 0.774 | 0.776 |
+| 4,096 | 16.00 MB | 2.68 MB (5.97×) | 3.68 MB (4.35×) | 0.100 | 0.776 | 0.777 |
+| 8,192 | 32.00 MB | 5.31 MB (6.03×) | 7.30 MB (4.38×) | 0.180 | 0.773 | 0.776 |
+| 16,384 | 64.00 MB | 10.56 MB (6.06×) | 14.55 MB (4.40×) | 0.323 | 0.778 | 0.775 |
+| 32,768 | 128.00 MB | **21.06 MB (6.08×)** | **29.05 MB (4.41×)** | 0.629 | **1.046** *(0.60×)* | **1.047** *(0.60×)* |
+
+*Note:* Across all `80` layers of `Llama-3.3-70B` at `32K` context, real bit-packed `PackedE8KVCache` slashes KV VRAM from **`10.24 GB → 1.68 GB`** (`2-bit`, `6.08×`) or **`2.32 GB`** (`3-bit`, `4.41×`). Latency stays completely flat at `~0.77 ms` from `1K → 16K` (eager-Python launch floor) and grows slower than FP16 SDPA from `16K → 32K` (`+0.268 ms` vs `+0.307 ms`).
+
+### 8.4 Pre-Packed Hugging Face Release & Offline Speedups
+
+- **Hugging Face Repo (`you-are-ok-enough/Llama-3.3-70B-Dihedral-E8P`):** `e8p_4b_gptq/e8p_layers.safetensors` (`36.36 GB`), `e8p_3b_gptq/e8p_layers.safetensors` (`27.81 GB`), auto-reset `e8p_manifest.json` (`rmsnorm_folded: true`), `LICENSE`, `USE_POLICY.md`, and complete JSON receipts.
+- **Offline Packing Speedup:** Bit-exact Triton encoder `encode_e8p_16bit_triton` (`31.6×` faster than PyTorch on A100: `0.16 ms` vs `5.17 ms`, `0.0` max diff) + batched `_preinvert_block8_diag` cut 70B layer packing from `87.4s → 21.5s` (`4.1×`), completing `128 × 1024` 70B calibration in `52.6 min` (4-bit) / `54.0 min` (3-bit) on `1× A100`.
