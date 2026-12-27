@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 
-from .e8_packed import PackedE8Linear, _set_submodule
+from .e8_packed import PackedE8Linear, _set_submodule, fold_rmsnorm_into_linears
 from .e8_quant import SCALAR_OPT_STEP, _pad_to_multiple, rht_forward, rht_inverse
 from .e8p_codec import E8P_REFINE_MULTS, E8P_SCALE, _encode_e8p_bits, _to_signed_int32
 from .e8s_codec import (
@@ -556,6 +556,7 @@ def calibrate_and_pack_model_e8p_gptq(
     fuse_projections: bool = False,
     offload_packed_during_calib: bool = False,
     auto_damp: bool = True,
+    fold_rmsnorm: bool = True,
 ) -> Dict[str, Any]:
     """Sequentially calibrate and pack all eligible decoder nn.Linear layers via Block-8 GPTQ + E8P.
 
@@ -565,6 +566,7 @@ def calibrate_and_pack_model_e8p_gptq(
     """
     was_training = model.training
     model.eval()
+    folded_norms = fold_rmsnorm_into_linears(model) if fold_rmsnorm else []
     work_dev = target_device if target_device is not None else next(model.parameters()).device
     cpu_dev = torch.device("cpu")
     layers = _find_decoder_layers(model)
@@ -881,6 +883,7 @@ def calibrate_and_pack_model_e8p_gptq(
         "h_err_reduction_pct": round(total_red, 2),
         "max_effective_damp": round(max_effective_damp, 4),
         "nonfinite_tokens_skipped": int(nonfinite_tokens_skipped),
+        "folded_norms": int(len(folded_norms)),
         "elapsed_sec": round(time.perf_counter() - t_total, 2),
     }
     out_summary.update(fusion_stats)

@@ -274,7 +274,15 @@ def load_engine(args: argparse.Namespace) -> DihedralServingEngine:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     device = torch.device(args.device if args.device else ("cuda:0" if torch.cuda.is_available() else "cpu"))
-    dtype = torch.float16 if device.type == "cuda" else torch.float32
+    if device.type == "cuda":
+        cc_major = torch.cuda.get_device_capability(device)[0]
+        from transformers import AutoConfig
+
+        cfg = AutoConfig.from_pretrained(args.model, token=os.environ.get("HF_TOKEN") or None)
+        cfg_dt = getattr(cfg, "torch_dtype", None) or getattr(cfg, "dtype", None)
+        dtype = torch.bfloat16 if (cc_major >= 8 and cfg_dt in (torch.bfloat16, "bfloat16")) else torch.float16
+    else:
+        dtype = torch.float32
     token = os.environ.get("HF_TOKEN") or None
 
     print(f"[dihedral-serve] Loading tokenizer & model {args.model} (device={device})...", flush=True)

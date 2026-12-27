@@ -597,6 +597,78 @@ def _sibling_seed_key(name: str) -> str:
     return name
 
 
+def _is_standard_rmsnorm(norm: Optional[nn.Module]) -> bool:
+    if norm is None or not hasattr(norm, "weight") or norm.weight is None:
+        return False
+    if getattr(norm, "bias", None) is not None:
+        return False
+    cls_name = type(norm).__name__.lower()
+    # Gemma RMSNorm computes (1 + weight), not weight; skip folding for Gemma-style norms.
+    if "gemma" in cls_name:
+        return False
+    return "rms" in cls_name and norm.weight.ndim == 1
+
+
+def fold_rmsnorm_into_linears(model: nn.Module) -> list[str]:
+    """Exactly fold pre-attention & pre-MLP RMSNorm weights into downstream nn.Linear projections.
+
+    Uses the exact identity RMSNorm(x; gamma) @ W^T + b == RMSNorm(x; 1) @ (W * gamma)^T + b.
+    Eliminates 1000x-5000x gauge-symmetry weight spikes (e.g. Llama-3.3-70B layer 0/33 weights
+    of 92-125 paired with gamma ~ 1e-5) with zero runtime overhead and zero extra bytes.
+    """
+    if getattr(model, "_dihedral_folded_norms", None):
+        return list(getattr(model, "_dihedral_folded_norms"))
+
+    layers = None
+    prefix = ""
+    if hasattr(model, "model") and hasattr(model.model, "layers"):
+        layers = model.model.layers
+        prefix = "model.layers"
+    if layers is None:
+        return []
+
+    folded_norms: list[str] = []
+    with torch.no_grad():
+        for i, layer in enumerate(layers):
+            in_norm = getattr(layer, "input_layernorm", None)
+            attn = getattr(layer, "self_attn", None)
+            if _is_standard_rmsnorm(in_norm) and attn is not None:
+                projs = [getattr(attn, n, None) for n in ("q_proj", "k_proj", "v_proj")]
+                if all(isinstance(p, nn.Linear) for p in projs):
+                    g = in_norm.weight.data.float()
+                    for p in projs:
+                        assert isinstance(p, nn.Linear)
+                        if p.weight.shape[1] == g.shape[0]:
+                            p.weight.data.copy_((p.weight.data.float() * g.unsqueeze(0)).to(p.weight.dtype))
+                    in_norm.weight.data.fill_(1.0)
+                    folded_norms.append(f"{prefix}.{i}.input_layernorm")
+
+            post_norm = getattr(layer, "post_attention_layernorm", None)
+            mlp = getattr(layer, "mlp", None)
+            if _is_standard_rmsnorm(post_norm) and mlp is not None:
+                projs = [getattr(mlp, n, None) for n in ("gate_proj", "up_proj")]
+                if all(isinstance(p, nn.Linear) for p in projs):
+                    g = post_norm.weight.data.float()
+                    for p in projs:
+                        assert isinstance(p, nn.Linear)
+                        if p.weight.shape[1] == g.shape[0]:
+                            p.weight.data.copy_((p.weight.data.float() * g.unsqueeze(0)).to(p.weight.dtype))
+                    post_norm.weight.data.fill_(1.0)
+                    folded_norms.append(f"{prefix}.{i}.post_attention_layernorm")
+
+    if folded_norms:
+        setattr(model, "_dihedral_folded_norms", folded_norms)
+    return folded_norms
+
+
+class _PackedLayerMap(dict):
+    """Dict of dotted_name -> PackedE8Linear carrying optional folded RMSNorm paths."""
+
+    def __init__(self, *args, folded_norms: Sequence[str] = (), **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.folded_norms: list[str] = list(folded_norms)
+
+
 def pack_model_linear_weights(
     model: nn.Module,
     bits: int = 3,
@@ -608,6 +680,7 @@ def pack_model_linear_weights(
     target_device: Optional[torch.device] = None,
     verbose: bool = False,
     fuse_projections: bool = False,
+    fold_rmsnorm: bool = True,
 ) -> Dict[str, float]:
     """Replace eligible nn.Linear layers in-place with real bit-packed PackedE8Linear.
 
@@ -616,6 +689,8 @@ def pack_model_linear_weights(
     modules (embeddings, norms, lm_head) are moved to `target_device` at the end.
     """
     import time
+
+    folded_norms = fold_rmsnorm_into_linears(model) if fold_rmsnorm else []
 
     exclude_set = set(exclude)
     targets = []
@@ -683,6 +758,7 @@ def pack_model_linear_weights(
         "packed_mb": round(packed_mb, 2),
         "compression_ratio": round(ratio, 3),
         "effective_bpp": round(eff_bpp, 3),
+        "folded_norms": float(len(folded_norms)),
     }
     out_stats.update(fusion_stats)
     return out_stats
@@ -703,12 +779,31 @@ def install_submodules(
     model: nn.Module,
     layer_map: Dict[str, nn.Module],
     target_device: Optional[torch.device] = None,
+    folded_norms: Optional[Sequence[str]] = None,
 ) -> None:
-    """Install a mapping of dotted module paths into `model` in-place, optionally moving to device."""
+    """Install a mapping of dotted module paths into `model` in-place, optionally moving to device.
+
+    Automatically resets folded RMSNorm weights to 1.0 when installing a bundle packed with
+    `fold_rmsnorm=True` (via `load_packed_e8_layers` or explicit `folded_norms`).
+    """
     for name, mod in layer_map.items():
         if target_device is not None:
             mod.to(target_device)
         _set_submodule(model, name, mod)
+
+    norms_to_reset = (
+        list(folded_norms)
+        if folded_norms is not None
+        else list(getattr(layer_map, "folded_norms", ()))
+    )
+    if norms_to_reset:
+        by_name = dict(model.named_modules())
+        with torch.no_grad():
+            for norm_name in norms_to_reset:
+                norm_mod = by_name.get(norm_name)
+                if norm_mod is not None and hasattr(norm_mod, "weight") and norm_mod.weight is not None:
+                    norm_mod.weight.data.fill_(1.0)
+        setattr(model, "_dihedral_folded_norms", norms_to_reset)
 
 
 def save_packed_e8_layers(
@@ -782,6 +877,11 @@ def save_packed_e8_layers(
         torch.save(tensors, str(out_path / weights_file))
         fmt = "torch"
 
+    folded_norms = list(getattr(model, "_dihedral_folded_norms", ()))
+    meta_out = dict(metadata or {})
+    if folded_norms:
+        meta_out["rmsnorm_folded"] = True
+        meta_out["n_folded_norms"] = len(folded_norms)
     manifest: Dict[str, object] = {
         "version": 1,
         "format": fmt,
@@ -789,7 +889,9 @@ def save_packed_e8_layers(
         "n_layers": len(layers_meta),
         "total_bytes": total_bytes,
         "total_mb": round(total_bytes / (1024.0 * 1024.0), 2),
-        "metadata": dict(metadata or {}),
+        "rmsnorm_folded": bool(folded_norms),
+        "folded_norms": folded_norms,
+        "metadata": meta_out,
         "layers": layers_meta,
     }
     (out_path / "e8p_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -818,7 +920,9 @@ def load_packed_e8_layers(
         tensors = torch.load(weights_path, map_location=dev, weights_only=True)
 
     layers_meta = manifest["layers"]
-    layer_map: Dict[str, PackedE8Linear] = {}
+    layer_map: Dict[str, PackedE8Linear] = _PackedLayerMap(
+        folded_norms=manifest.get("folded_norms", ())
+    )
     for name, spec in layers_meta.items():
         pw = tensors[f"{name}.packed_weight"]
         if spec.get("weight_is_uint16"):

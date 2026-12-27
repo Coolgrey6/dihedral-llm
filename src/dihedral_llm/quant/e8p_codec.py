@@ -31,7 +31,7 @@ E8P_SCALE: Dict[int, float] = {
 }
 E8P_ALPHA3: float = 0.55
 E8P_ALPHA4: float = 0.27
-E8P_REFINE_MULTS: Tuple[float, ...] = (0.90, 1.00, 1.12)
+E8P_REFINE_MULTS: Tuple[float, ...] = (0.78, 0.90, 1.00, 1.12, 1.30, 1.54, 1.96)
 
 _E8P_CACHE: Dict[str, Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _KEY_TO_IDX_CACHE: Dict[str, torch.Tensor] = {}

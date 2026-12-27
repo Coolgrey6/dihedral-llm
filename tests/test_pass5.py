@@ -231,3 +231,51 @@ def test_gptq_bfloat16_auto_damp_and_finite_outputs():
     with torch.no_grad():
         logits = m_bf16(input_ids=calib[0]).logits
     assert logits.dtype == torch.bfloat16 and torch.isfinite(logits).all()
+
+
+def test_rmsnorm_fold_eliminates_spike_and_roundtrips_bundle(tmp_path):
+    """Exact RMSNorm folding removes gauge-symmetry 100x weight spikes and auto-resets norms on load."""
+    from dihedral_llm.quant import (
+        fold_rmsnorm_into_linears,
+        install_submodules,
+        load_packed_e8_layers,
+        pack_model_linear_weights,
+        save_packed_e8_layers,
+    )
+
+    torch.manual_seed(7)
+    m_orig = _tiny_qwen2().eval()
+    # Inject a Llama-3.3-70B-style gauge spike: tiny gamma = 1e-4, huge weight col = 100.0
+    with torch.no_grad():
+        lay0 = m_orig.model.layers[0]
+        lay0.input_layernorm.weight.data[3] = 1e-4
+        for p in (lay0.self_attn.q_proj, lay0.self_attn.k_proj, lay0.self_attn.v_proj):
+            p.weight.data[:, 3] = 100.0
+    m_reload = _tiny_qwen2().eval()
+    m_reload.load_state_dict(m_orig.state_dict())
+
+    inp = torch.randint(0, 256, (1, 16))
+    with torch.no_grad():
+        y_orig = m_orig(input_ids=inp).logits
+
+    folded = fold_rmsnorm_into_linears(m_orig)
+    assert len(folded) == 4  # 2 layers x (input_layernorm + post_attention_layernorm)
+    assert m_orig.model.layers[0].self_attn.v_proj.weight.data.abs().max().item() < 1.0
+    with torch.no_grad():
+        y_folded = m_orig(input_ids=inp).logits
+    assert torch.allclose(y_orig, y_folded, atol=1e-4, rtol=1e-4)
+
+    pack_model_linear_weights(m_orig, bits=4, group_size=64, codec="e8p", fold_rmsnorm=True)
+    with torch.no_grad():
+        y_packed = m_orig(input_ids=inp).logits
+
+    out_dir = tmp_path / "folded_4b"
+    manifest = save_packed_e8_layers(m_orig, str(out_dir), metadata={"bits": 4})
+    assert manifest["rmsnorm_folded"] is True
+    assert len(manifest["folded_norms"]) == 4
+
+    loaded_map, _ = load_packed_e8_layers(str(out_dir), device="cpu")
+    install_submodules(m_reload, loaded_map, target_device=torch.device("cpu"))
+    with torch.no_grad():
+        y_reloaded = m_reload(input_ids=inp).logits
+    assert torch.allclose(y_packed, y_reloaded, atol=0.0, rtol=0.0)
