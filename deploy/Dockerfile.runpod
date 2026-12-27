@@ -12,6 +12,11 @@
 
 FROM runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404
 
+# Override base image OCI source label so GHCR links package ownership to Coolgrey6/dihedral-llm
+LABEL org.opencontainers.image.source="https://github.com/Coolgrey6/dihedral-llm" \
+      org.opencontainers.image.description="GreenAIHosting.com private Dihedral-E8 70B DP4A CUDA-Graph serving image" \
+      org.opencontainers.image.licenses="Proprietary"
+
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     HF_HUB_ENABLE_HF_TRANSFER=1 \
