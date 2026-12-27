@@ -51,7 +51,7 @@ def _load_extension() -> Any:
         from torch.utils.cpp_extension import load
 
         _EXT_MODULE = load(
-            name="dihedral_e8p_cuda_v2",
+            name="dihedral_e8p_cuda_v3",
             sources=[str(cu_path)],
             extra_cuda_cflags=[
                 "-O3",
@@ -82,20 +82,29 @@ def cuda_ext_error() -> Optional[str]:
 
 
 def _choose_split_k(m: int, n: int, k: int, n_groups: int, sm_count: int) -> int:
-    """Choose Split-K factor targeting ~8-12 active blocks/SM with 3 KiB shared-memory occupancy."""
-    grid_n = (n + 127) // 128
+    """Choose Split-K tuned for BLOCK_N=256 DP4A kernel (~1000-3500 blocks on A100/H100)."""
+    grid_n = (n + 255) // 256
     m_tile = 1 if m == 1 else (4 if m <= 4 else 8)
     grid_m = (m + m_tile - 1) // m_tile
     base_blocks = grid_n * grid_m
-    target_blocks = max(128, 8 * sm_count) if k >= 8192 else max(96, 4 * sm_count)
-    if base_blocks >= target_blocks // 2 and n >= 32768:
-        # Large N (e.g. gate_up_fused N=57344 -> 448 blocks): split_k=1 avoids partial reduction HBM traffic
-        return 1
+    if sm_count >= 80:
+        # Empirically optimal on A100-SXM4 (108 SMs): ~8-16 groups/block keeps L2 hot
+        if m == 1:
+            if k >= 16384:
+                sk = 64
+            elif n >= 32768:
+                sk = 16
+            else:
+                sk = 32
+        else:
+            # Cap partial buffer size for batched M=4..8 while saturating SMs
+            sk = 16 if k >= 16384 else (8 if n < 32768 else 4)
+        return max(1, min(sk, n_groups))
+    target_blocks = max(128, 6 * sm_count)
     if base_blocks >= target_blocks:
         return 1
     sk = (target_blocks + base_blocks - 1) // base_blocks
-    max_sk = 16 if (sm_count >= 80 and n_groups >= 32) else 8
-    return max(1, min(sk, max_sk, n_groups))
+    return max(1, min(sk, 16, n_groups))
 
 
 def e8p_gemv_cuda(

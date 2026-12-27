@@ -89,8 +89,10 @@ class CUDAGraphE8Decoder:
         with torch.cuda.stream(s):
             for step in range(3):
                 self._static_cache_pos.fill_(step)
+                pos_ids = self._static_cache_pos.unsqueeze(0).expand(batch_size, 1)
                 _ = self.model(
                     input_ids=self._static_input_ids,
+                    position_ids=pos_ids,
                     past_key_values=self._static_cache,
                     cache_position=self._static_cache_pos,
                     use_cache=True,
@@ -101,10 +103,12 @@ class CUDAGraphE8Decoder:
         # Capture the 1-token decode step cleanly
         self._reset_cache()
         self._static_cache_pos.fill_(1)
+        pos_ids = self._static_cache_pos.unsqueeze(0).expand(batch_size, 1)
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             out = self.model(
                 input_ids=self._static_input_ids,
+                position_ids=pos_ids,
                 past_key_values=self._static_cache,
                 cache_position=self._static_cache_pos,
                 use_cache=True,
