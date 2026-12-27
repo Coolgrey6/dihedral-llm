@@ -1,0 +1,77 @@
+# GreenAIHosting.com — Production Runpod Pod Serving Image (Dihedral-E8 70B DP4A + CUDA-Graph)
+#
+# Built natively for linux/amd64 from private Coolgrey6/dihedral-llm via:
+#   - GitHub Actions (.github/workflows/build-runpod-image.yml) -> private ghcr.io/coolgrey6/greenai-dihedral-serve:latest
+#   - OR locally: docker buildx build --platform linux/amd64 -f deploy/Dockerfile.runpod -t ghcr.io/coolgrey6/greenai-dihedral-serve:latest --push .
+#
+# Key Runpod architecture choices:
+#   1. Pinned official Runpod PyTorch 2.8 + CUDA 12.8.1 base (preserves /start.sh SSH & web terminal).
+#   2. Code & pre-compiled DP4A CUDA C++ extension live in /opt/ (never shadowed by /workspace volume mounts).
+#   3. AOT-compiles e8p_cuda.cu for SM 8.0 (A100), 8.6 (A40), 8.9 (L40S/RTX 6000 Ada), and 9.0+PTX (H100/Blackwell).
+#   4. Zero secrets baked into layers; HF_TOKEN & VLLM_API_KEY are injected strictly at runtime.
+
+FROM runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    HF_HUB_ENABLE_HF_TRANSFER=1 \
+    HF_HOME=/workspace/hf_cache \
+    TORCH_EXTENSIONS_DIR=/opt/torch_extensions \
+    TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0+PTX" \
+    PORT=8000 \
+    GREENAI_BASE_MODEL="meta-llama/Llama-3.3-70B-Instruct" \
+    GREENAI_BITS="4" \
+    GREENAI_MAX_CACHE_LEN="4096"
+
+# 1. Minimal system build tool for DP4A CUDA extension (cached layer)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/dihedral-llm
+
+# 2. Serving Python dependencies (cached layer, reuses base PyTorch 2.8 + CUDA 12.8)
+RUN pip install --no-cache-dir \
+    "transformers>=4.48,<5" \
+    "accelerate>=1.2" \
+    "safetensors>=0.4.5" \
+    "huggingface_hub>=0.27" \
+    "hf_transfer>=0.1.8" \
+    "nvidia-ml-py>=12.560" \
+    "pyyaml>=6.0" \
+    "tqdm>=4.66"
+
+# 3. Copy private Dihedral-E8 source & install editable outside /workspace
+COPY pyproject.toml ./
+COPY src ./src
+COPY scripts/dihedral_serve.py ./scripts/dihedral_serve.py
+RUN pip install --no-cache-dir --no-deps -e /opt/dihedral-llm
+
+# 4. Pre-compile dihedral_e8p_cuda_v3.so AOT into /opt/torch_extensions so customer pods skip nvcc wait
+RUN mkdir -p "${TORCH_EXTENSIONS_DIR}" && python3 - <<'PY'
+from pathlib import Path
+from torch.utils.cpp_extension import load
+
+cu_path = Path("/opt/dihedral-llm/src/dihedral_llm/quant/csrc/e8p_cuda.cu")
+assert cu_path.is_file(), f"Missing {cu_path}"
+load(
+    name="dihedral_e8p_cuda_v3",
+    sources=[str(cu_path)],
+    extra_cuda_cflags=[
+        "-O3",
+        "--use_fast_math",
+        "-lineinfo",
+        "--expt-relaxed-constexpr",
+    ],
+    verbose=True,
+)
+print("AOT-compiled dihedral_e8p_cuda_v3 successfully for SM 8.0/8.6/8.9/9.0+PTX.")
+PY
+
+# 5. Entrypoint preserves Runpod /start.sh (SSH / web terminal) and execs PID 1 serving process
+COPY deploy/run.sh /opt/greenai/run.sh
+RUN chmod +x /opt/greenai/run.sh
+
+EXPOSE 8000
+
+CMD ["/opt/greenai/run.sh"]

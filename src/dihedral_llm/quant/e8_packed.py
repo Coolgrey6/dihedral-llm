@@ -12,7 +12,7 @@ when available (with a vectorized PyTorch fallback for CPU/MPS).
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -869,11 +869,18 @@ def install_submodules(
     )
     if norms_to_reset:
         by_name = dict(model.named_modules())
+        norm_dev = target_device if target_device is not None else torch.device("cpu")
         with torch.no_grad():
             for norm_name in norms_to_reset:
                 norm_mod = by_name.get(norm_name)
                 if norm_mod is not None and hasattr(norm_mod, "weight") and norm_mod.weight is not None:
-                    norm_mod.weight.data.fill_(1.0)
+                    if norm_mod.weight.is_meta:
+                        norm_mod.weight = nn.Parameter(
+                            torch.ones(norm_mod.weight.shape, dtype=norm_mod.weight.dtype, device=norm_dev),
+                            requires_grad=False,
+                        )
+                    else:
+                        norm_mod.weight.data.fill_(1.0)
         setattr(model, "_dihedral_folded_norms", norms_to_reset)
 
 
@@ -881,6 +888,7 @@ def save_packed_e8_layers(
     model: nn.Module,
     out_dir: str,
     metadata: Optional[Dict[str, object]] = None,
+    save_non_linear: bool = False,
 ) -> Dict[str, object]:
     """Save only the PackedE8Linear layers of `model` to a compact safetensors bundle + manifest.
 
@@ -948,6 +956,30 @@ def save_packed_e8_layers(
         torch.save(tensors, str(out_path / weights_file))
         fmt = "torch"
 
+    non_linear_file: Optional[str] = None
+    if save_non_linear:
+        packed_prefixes = tuple(f"{n}." for n in layers_meta.keys())
+        non_linear_tensors: Dict[str, torch.Tensor] = {}
+        seen_data_ptrs = set()
+        for pname, param in model.named_parameters():
+            if pname.startswith(packed_prefixes):
+                continue
+            t = param.detach().cpu().contiguous()
+            # Avoid safetensors shared-memory error when tie_word_embeddings is True
+            if t.data_ptr() in seen_data_ptrs:
+                t = t.clone()
+            seen_data_ptrs.add(t.data_ptr())
+            non_linear_tensors[pname] = t
+        if non_linear_tensors:
+            if fmt == "safetensors":
+                from safetensors.torch import save_file as _save_nl
+
+                non_linear_file = "non_linear.safetensors"
+                _save_nl(non_linear_tensors, str(out_path / non_linear_file))
+            else:
+                non_linear_file = "non_linear.pt"
+                torch.save(non_linear_tensors, str(out_path / non_linear_file))
+
     folded_norms = list(getattr(model, "_dihedral_folded_norms", ()))
     meta_out = dict(metadata or {})
     if folded_norms:
@@ -957,6 +989,7 @@ def save_packed_e8_layers(
         "version": 1,
         "format": fmt,
         "weights_file": weights_file,
+        "non_linear_file": non_linear_file,
         "n_layers": len(layers_meta),
         "total_bytes": total_bytes,
         "total_mb": round(total_bytes / (1024.0 * 1024.0), 2),
@@ -1017,3 +1050,212 @@ def load_packed_e8_layers(
         layer_map[name] = mod
 
     return layer_map, manifest
+
+
+def _assign_param_by_name(model: nn.Module, dotted_name: str, tensor: torch.Tensor) -> None:
+    parts = dotted_name.split(".")
+    parent: nn.Module = model
+    for p in parts[:-1]:
+        parent = getattr(parent, p)
+    attr = parts[-1]
+    setattr(parent, attr, nn.Parameter(tensor, requires_grad=False))
+
+
+def _materialize_meta_buffers(model: nn.Module, config: Any) -> None:
+    """Recompute non-persistent buffers (such as rotary_emb.inv_freq) initialized on meta device."""
+    for _, mod in model.named_modules():
+        meta_bufs = [bname for bname, buf in mod.named_buffers(recurse=False) if buf is not None and buf.is_meta]
+        if not meta_bufs:
+            continue
+        if hasattr(mod, "rope_init_fn") and callable(mod.rope_init_fn):
+            inv_freq, attn_scaling = mod.rope_init_fn(config, device=torch.device("cpu"))
+            mod.register_buffer("inv_freq", inv_freq, persistent=False)
+            if hasattr(mod, "original_inv_freq"):
+                mod.original_inv_freq = inv_freq
+            if hasattr(mod, "attention_scaling"):
+                mod.attention_scaling = attn_scaling
+            continue
+        for bname in meta_bufs:
+            buf = mod._buffers[bname]
+            if buf is not None and buf.is_meta:
+                mod._buffers[bname] = torch.zeros(buf.shape, dtype=buf.dtype, device="cpu")
+
+
+def _extract_non_linear_from_source(
+    base_model: str,
+    needed_keys: Sequence[str],
+    token: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+) -> Dict[str, torch.Tensor]:
+    """Load ONLY the needed non-linear tensors (~2-4 GB) without downloading the full 140 GB model."""
+    import json
+    from pathlib import Path
+    from safetensors import safe_open
+
+    needed_set = set(needed_keys)
+    found: Dict[str, torch.Tensor] = {}
+    base_path = Path(base_model)
+    is_local = base_path.is_dir()
+
+    def _resolve_file(filename: str) -> Optional[str]:
+        if is_local:
+            p = base_path / filename
+            return str(p) if p.is_file() else None
+        from huggingface_hub import hf_hub_download
+
+        try:
+            return hf_hub_download(
+                repo_id=base_model,
+                filename=filename,
+                token=token,
+                cache_dir=cache_dir,
+            )
+        except Exception:
+            return None
+
+    index_file = _resolve_file("model.safetensors.index.json")
+    if index_file:
+        index = json.loads(Path(index_file).read_text(encoding="utf-8"))
+        weight_map: Dict[str, str] = index.get("weight_map", {})
+        shard_to_keys: Dict[str, list[str]] = {}
+        for k in needed_set:
+            shard = weight_map.get(k)
+            if shard:
+                shard_to_keys.setdefault(shard, []).append(k)
+        for shard, keys in shard_to_keys.items():
+            shard_path = _resolve_file(shard)
+            if not shard_path:
+                raise FileNotFoundError(f"Could not resolve safetensors shard {shard!r} from {base_model!r}")
+            with safe_open(shard_path, framework="pt", device="cpu") as f:
+                avail = set(f.keys())
+                for k in keys:
+                    if k in avail:
+                        found[k] = f.get_tensor(k)
+    else:
+        single_file = _resolve_file("model.safetensors")
+        if not single_file:
+            raise FileNotFoundError(
+                f"Neither model.safetensors.index.json nor model.safetensors found for {base_model!r}"
+            )
+        with safe_open(single_file, framework="pt", device="cpu") as f:
+            avail = set(f.keys())
+            for k in needed_set:
+                if k in avail:
+                    found[k] = f.get_tensor(k)
+
+    return found
+
+
+def load_packed_causal_lm(
+    base_model: str,
+    packed_dir: str,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.bfloat16,
+    fuse: bool = True,
+    token: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+) -> Tuple[nn.Module, Dict[str, Any]]:
+    """Fast, low-RAM CausalLM loader for pre-packed Dihedral-E8 bundles.
+
+    Builds the HuggingFace architecture skeleton on `meta` device (0 bytes RAM), installs
+    pre-packed `PackedE8Linear` layers, and loads ONLY the non-linear weights (~4 GB for 70B:
+    `embed_tokens`, `lm_head`, and `norm` layers) from `non_linear.safetensors` or by reading
+    ONLY the 1-2 required shards of `base_model` — completely avoiding the 140 GB FP16 download
+    so 70B boots cleanly even on a 48 GB A40 pod with 48 GB host RAM.
+    """
+    import hashlib
+    from pathlib import Path
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    cfg = AutoConfig.from_pretrained(base_model, token=token)
+    with torch.device("meta"):
+        try:
+            model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
+        except TypeError:
+            model = AutoModelForCausalLM.from_config(cfg, torch_dtype=dtype)
+    model.eval()
+
+    layers, manifest = load_packed_e8_layers(packed_dir, device="cpu")
+    install_submodules(model, layers, target_device=torch.device("cpu"))
+
+    meta_params = [name for name, p in model.named_parameters() if p.is_meta]
+    tie_emb = bool(getattr(cfg, "tie_word_embeddings", False))
+    needed_keys = [
+        k for k in meta_params if not (tie_emb and k == "lm_head.weight" and "model.embed_tokens.weight" in meta_params)
+    ]
+
+    non_linear_source = "none"
+    loaded_tensors: Dict[str, torch.Tensor] = {}
+
+    if needed_keys:
+        packed_path = Path(packed_dir)
+        nl_name = manifest.get("non_linear_file") or "non_linear.safetensors"
+        bundled_nl = packed_path / str(nl_name)
+
+        safe_tag = hashlib.sha256(f"{base_model}:{str(dtype)}".encode("utf-8")).hexdigest()[:12]
+        cached_nl = (Path(cache_dir) / f"non_linear_{safe_tag}.safetensors") if cache_dir else None
+
+        if bundled_nl.is_file():
+            if bundled_nl.suffix == ".safetensors":
+                from safetensors.torch import load_file as _load_nl
+
+                loaded_tensors = _load_nl(str(bundled_nl), device="cpu")
+            else:
+                loaded_tensors = torch.load(str(bundled_nl), map_location="cpu", weights_only=True)
+            non_linear_source = str(bundled_nl)
+        elif cached_nl is not None and cached_nl.is_file():
+            from safetensors.torch import load_file as _load_nl
+
+            cand = _load_nl(str(cached_nl), device="cpu")
+            if all(k in cand for k in needed_keys):
+                loaded_tensors = cand
+                non_linear_source = str(cached_nl)
+
+        missing_now = [k for k in needed_keys if k not in loaded_tensors]
+        if missing_now:
+            extracted = _extract_non_linear_from_source(
+                base_model=base_model,
+                needed_keys=missing_now,
+                token=token,
+                cache_dir=cache_dir,
+            )
+            loaded_tensors.update(extracted)
+            non_linear_source = f"selective_shards:{base_model}"
+            if cached_nl is not None and all(k in loaded_tensors for k in needed_keys):
+                from safetensors.torch import save_file as _save_nl
+
+                cached_nl.parent.mkdir(parents=True, exist_ok=True)
+                to_cache = {k: loaded_tensors[k].to(dtype=dtype).contiguous() for k in needed_keys}
+                _save_nl(to_cache, str(cached_nl))
+
+        for k in needed_keys:
+            if k not in loaded_tensors:
+                raise KeyError(f"Missing non-linear parameter {k!r} when loading packed model {base_model!r}")
+            _assign_param_by_name(model, k, loaded_tensors[k].to(dtype=dtype).contiguous())
+
+        if tie_emb and hasattr(model, "tie_weights"):
+            model.tie_weights()
+
+    _materialize_meta_buffers(model, cfg)
+
+    leftover_meta = [n for n, p in model.named_parameters() if p.is_meta] + [
+        n for n, b in model.named_buffers() if b is not None and b.is_meta
+    ]
+    if leftover_meta:
+        raise RuntimeError(f"Unresolved meta tensors after fast packed load: {leftover_meta[:8]}")
+
+    fused_stats: Dict[str, float] = {}
+    if fuse:
+        from .e8_fused import fuse_packed_transformer_projections
+
+        fused_stats = fuse_packed_transformer_projections(model)
+
+    target_dev = torch.device(device)
+    model.to(target_dev)
+    model.eval()
+    return model, {
+        "manifest": manifest,
+        "fusion": fused_stats,
+        "non_linear_source": non_linear_source,
+        "bits": int(manifest.get("metadata", {}).get("bits", 4)),
+    }
