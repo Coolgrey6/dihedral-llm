@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from .e8_quant import (
     SCALE_REFINE_MULTS,
     _get_rht_matrix,
+    _get_rht_signs,
     _pad_to_multiple,
     nearest_e8,
     rht_forward,
@@ -37,6 +38,7 @@ from .e8p_codec import (
     pack_e8p_weight,
     unpack_e8p_weight,
 )
+from .e8p_cuda import cuda_ext_available, e8p_dequant_t_cuda, e8p_gemv_cuda
 from .e8p_triton import e8p_dequant_t_triton, e8p_dequant_triton, e8p_gemv_triton
 
 # Empirically calibrated Voronoi scale factors s_b for z = (x_rot / rms) * s_b
@@ -377,6 +379,7 @@ class PackedE8Linear(nn.Module):
         self._cached_lut_dev: Optional[torch.device] = None
         self._cached_lut: Optional[torch.Tensor] = None
         self._cached_root_lut: Optional[torch.Tensor] = None
+        self._cached_rht_signs: Optional[torch.Tensor] = None
         self._cached_gemv_max_m: int = 4
 
     @classmethod
@@ -494,6 +497,74 @@ class PackedE8Linear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
         xp = F.pad(x, (0, self.pad)) if self.pad else x
+
+        # Fast path 1: shared-memory LUT CUDA C++ extension (fuses 64-pt RHT directly into GEMV!)
+        if (
+            xp.is_cuda
+            and self.codec == "e8p"
+            and xp.dtype in (torch.float16, torch.bfloat16)
+            and cuda_ext_available()
+        ):
+            if self._cached_lut is None or self._cached_lut_dev != xp.device:
+                _, _, self._cached_lut, _ = get_e8p_tables(xp.device)
+                _, self._cached_root_lut, _ = get_e8_root_tables(xp.device)
+                self._cached_rht_signs = _get_rht_signs(
+                    self.group_size, self.seed, xp.device, torch.float32
+                ).contiguous()
+                self._cached_gemv_max_m = 1 if torch.cuda.get_device_capability(xp.device)[0] >= 8 else 4
+                self._cached_lut_dev = xp.device
+            m = xp.reshape(-1, xp.shape[-1]).shape[0]
+            if m <= 8 and self.group_size == 64:
+                return e8p_gemv_cuda(
+                    xp,
+                    self.packed_weight,
+                    self.packed_aux,
+                    self.scales,
+                    bits=self.bits,
+                    group_size=self.group_size,
+                    bias=self.bias,
+                    lut_packed=self._cached_lut,
+                    root_lut_packed=self._cached_root_lut,
+                    rht_signs=self._cached_rht_signs,
+                ).to(orig_dtype)
+            # Pre-rotate x for M > 8 (prefill) or non-64 group_size
+            if self._cached_q is None or self._cached_q_dev != xp.device or self._cached_q_dtype != xp.dtype:
+                self._cached_q, _ = _get_rht_matrix(self.group_size, self.seed, xp.device, xp.dtype)
+                self._cached_q_dev = xp.device
+                self._cached_q_dtype = xp.dtype
+            orig_s = xp.shape
+            x_rot = torch.matmul(
+                xp.reshape(*orig_s[:-1], orig_s[-1] // self.group_size, self.group_size),
+                self._cached_q,
+            ).reshape(orig_s)
+            if m <= 8:
+                return e8p_gemv_cuda(
+                    x_rot,
+                    self.packed_weight,
+                    self.packed_aux,
+                    self.scales,
+                    bits=self.bits,
+                    group_size=self.group_size,
+                    bias=self.bias,
+                    lut_packed=self._cached_lut,
+                    root_lut_packed=self._cached_root_lut,
+                    rht_signs=None,
+                ).to(orig_dtype)
+            w_rot_t = e8p_dequant_t_cuda(
+                self.packed_weight,
+                self.packed_aux,
+                self.scales,
+                bits=self.bits,
+                group_size=self.group_size,
+                out_dtype=x_rot.dtype,
+                lut_packed=self._cached_lut,
+                root_lut_packed=self._cached_root_lut,
+            )
+            out = torch.matmul(x_rot, w_rot_t)
+            if self.bias is not None:
+                out = out + self.bias.to(x_rot.dtype)
+            return out.to(orig_dtype)
+
         if xp.is_cuda and xp.dtype in (torch.float16, torch.bfloat16):
             if self._cached_q is None or self._cached_q_dev != xp.device or self._cached_q_dtype != xp.dtype:
                 self._cached_q, _ = _get_rht_matrix(

@@ -11,9 +11,11 @@ from .e8p_codec import (
     pack_e8p_weight,
     unpack_e8p_weight,
 )
+from .e8_cudagraph import CUDAGraphE8Decoder
 from .e8_fused import FusedPackedE8Group, fuse_packed_transformer_projections
 from .e8_kv_packed import PackedE8KVCache
 from .e8_kv_triton import packed_e8p_kv_attention, packed_e8p_pv_out, packed_e8p_qk_scores
+from .e8p_cuda import cuda_ext_available, e8p_dequant_t_cuda, e8p_gemv_cuda
 from .e8p_gptq import (
     calibrate_and_pack_model_e8p_gptq,
     compute_gptq_cholesky,
@@ -80,6 +82,7 @@ from .e8s_codec import (
     unpack_e8s_weight,
 )
 from .e8_triton import triton_available
+from .vllm_e8p import DihedralE8PConfig, DihedralE8PLinearMethod, register_vllm_dihedral_e8p, vllm_available
 
 __all__ = [
     "E8P_ALPHA3",
@@ -90,6 +93,9 @@ __all__ = [
     "SCALAR_OPT_STEP",
     "E8S_15B_STEP",
     "E8S_175B_STEP",
+    "CUDAGraphE8Decoder",
+    "DihedralE8PConfig",
+    "DihedralE8PLinearMethod",
     "FusedPackedE8Group",
     "PackedE8KVCache",
     "PackedE8Linear",
@@ -97,6 +103,7 @@ __all__ = [
     "QuantizedKVCache",
     "calibrate_and_pack_model_e8p_gptq",
     "compute_gptq_cholesky",
+    "cuda_ext_available",
     "decode_e8_root_8bit",
     "decode_e8_voronoi_codes",
     "decode_e8p_16bit",
@@ -104,8 +111,10 @@ __all__ = [
     "e8_ball_count",
     "e8_ball_kmax",
     "e8p_batched_gemm_triton",
+    "e8p_dequant_t_cuda",
     "e8p_dequant_t_triton",
     "e8p_dequant_triton",
+    "e8p_gemv_cuda",
     "e8p_gemv_triton",
     "e8s_15b_gemm_triton",
     "encode_e8_root_8bit",
@@ -141,6 +150,7 @@ __all__ = [
     "quantize_scalar_rtn",
     "quantize_tensor",
     "quantize_weight_gptq_control",
+    "register_vllm_dihedral_e8p",
     "rht_forward",
     "rht_inverse",
     "rotate_hessian",
@@ -153,4 +163,5 @@ __all__ = [
     "unpack_e8_tensor",
     "unpack_e8p_weight",
     "unpack_e8s_weight",
+    "vllm_available",
 ]

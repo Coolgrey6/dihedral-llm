@@ -258,3 +258,53 @@ def test_encode_e8p_16bit_triton_matches_cpu_reference_bit_exact():
     c_tri, q_tri = encode_e8p_16bit_triton(x_cpu.cuda())
     assert torch.equal(c_tri.cpu(), c_cpu)
     assert torch.equal(q_tri.cpu(), q_cpu)
+
+
+def test_vllm_config_and_cudagraph_imports_cleanly():
+    from dihedral_llm.quant import (
+        CUDAGraphE8Decoder,
+        DihedralE8PConfig,
+        DihedralE8PLinearMethod,
+        cuda_ext_available,
+        vllm_available,
+    )
+
+    cfg = DihedralE8PConfig.from_config({"rmsnorm_folded": True, "metadata": {"bits": 4, "group_size": 64}})
+    assert cfg.get_name() == "dihedral_e8p"
+    assert cfg.bits == 4 and cfg.group_size == 64 and cfg.rmsnorm_folded is True
+    assert cfg.get_min_capability() == 75
+    lin = nn.Linear(64, 128, bias=False)
+    method = cfg.get_quant_method(lin, "model.layers.0.mlp.down_proj")
+    assert isinstance(method, DihedralE8PLinearMethod)
+    assert cfg.get_quant_method(lin, "lm_head") is None
+    assert isinstance(vllm_available(), bool)
+    assert isinstance(cuda_ext_available(), bool)
+    assert CUDAGraphE8Decoder is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA GPU + nvcc")
+def test_e8p_cuda_cpp_matches_pytorch_reference():
+    from dihedral_llm.quant import cuda_ext_available, e8p_dequant_t_cuda, e8p_gemv_cuda
+    from dihedral_llm.quant.e8_quant import _get_rht_signs
+
+    if not cuda_ext_available():
+        pytest.skip("CUDA C++ extension unavailable")
+    torch.manual_seed(77)
+    for dt in (torch.float16, torch.bfloat16):
+        for bits in (2, 3, 4):
+            lin = nn.Linear(256, 195, bias=True).cuda().to(dt)
+            plin = PackedE8Linear.from_linear(lin, bits=bits, group_size=64, seed=19, refine_scale=False, codec="e8p")
+            w_rot_ref = plin.unpack_weight(apply_rht_inverse=False, out_dtype=torch.float32)
+            w_unp_ref = plin.unpack_weight(apply_rht_inverse=True, out_dtype=torch.float32)
+            w_t = e8p_dequant_t_cuda(plin.packed_weight, plin.packed_aux, plin.scales, bits=bits, group_size=64, out_dtype=dt)
+            assert torch.allclose(w_t.T.float(), w_rot_ref, atol=5e-2, rtol=5e-2)
+            signs = _get_rht_signs(64, 19, lin.weight.device, torch.float32).contiguous()
+            for m in (1, 4, 8):
+                x = torch.randn(m, 256, device="cuda", dtype=dt)
+                y_cu = e8p_gemv_cuda(
+                    x, plin.packed_weight, plin.packed_aux, plin.scales,
+                    bits=bits, group_size=64, bias=plin.bias, rht_signs=signs,
+                ).float()
+                y_ref = F.linear(x.float(), w_unp_ref, plin.bias.float())
+                rel = (y_cu - y_ref).norm().item() / y_ref.norm().clamp_min(1e-6).item()
+                assert rel < 0.015, f"dt={dt} b={bits} m={m} rel={rel}"

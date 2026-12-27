@@ -27,6 +27,9 @@ demo = ["gradio>=4.0"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"dihedral_llm.quant" = ["csrc/*.cu"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]

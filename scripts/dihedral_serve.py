@@ -40,7 +40,9 @@ for _p in (_SCRIPT_DIR, _SRC_DIR):
         sys.path.insert(0, _p)
 
 from dihedral_llm.quant import (
+    CUDAGraphE8Decoder,
     PackedE8KVCache,
+    cuda_ext_available,
     fuse_packed_transformer_projections,
     install_submodules,
     load_packed_e8_layers,
@@ -61,6 +63,8 @@ class DihedralServingEngine:
         bits: int,
         kv_bits: int = 16,
         fused_stats: Optional[Dict[str, float]] = None,
+        use_cudagraph: bool = False,
+        max_cache_len: int = 2048,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -69,6 +73,12 @@ class DihedralServingEngine:
         self.bits = int(bits)
         self.kv_bits = int(kv_bits)
         self.fused_stats = fused_stats or {}
+        self.use_cudagraph = bool(use_cudagraph and device.type == "cuda")
+        self._cg_decoder: Optional[CUDAGraphE8Decoder] = (
+            CUDAGraphE8Decoder(model, max_batch_size=1, max_cache_len=max_cache_len, device=device)
+            if self.use_cudagraph
+            else None
+        )
         self._lock = threading.Lock()
 
     def vram_mb(self) -> float:
@@ -83,6 +93,8 @@ class DihedralServingEngine:
             "device": str(self.device),
             "gpu_name": torch.cuda.get_device_name(self.device) if self.device.type == "cuda" else None,
             "triton_available": bool(triton_available()),
+            "cuda_ext_available": bool(cuda_ext_available()),
+            "cudagraph_enabled": bool(self.use_cudagraph),
             "weight_bits": self.bits,
             "kv_bits": self.kv_bits,
             "vram_allocated_mb": round(self.vram_mb(), 2),
@@ -125,13 +137,25 @@ class DihedralServingEngine:
                 gen_kwargs["past_key_values"] = kv_cache
                 gen_kwargs["use_cache"] = True
 
-            if self.device.type == "cuda":
-                torch.cuda.synchronize(self.device)
-            t0 = time.perf_counter()
-            out = self.model.generate(input_ids=input_ids, attention_mask=attention_mask, **gen_kwargs)
-            if self.device.type == "cuda":
-                torch.cuda.synchronize(self.device)
-            elapsed_s = max(time.perf_counter() - t0, 1e-6)
+            if self._cg_decoder is not None and eff_kv_bits not in (2, 3) and (prompt_tokens + max(1, int(max_tokens)) <= self._cg_decoder.max_cache_len):
+                t0 = time.perf_counter()
+                out, cg_metrics = self._cg_decoder.generate(
+                    input_ids=input_ids,
+                    max_new_tokens=max(1, int(max_tokens)),
+                    eos_token_id=self.tokenizer.eos_token_id,
+                    temperature=float(temperature),
+                    top_p=float(top_p),
+                )
+                elapsed_s = max(time.perf_counter() - t0, 1e-6)
+                _ = cg_metrics
+            else:
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                t0 = time.perf_counter()
+                out = self.model.generate(input_ids=input_ids, attention_mask=attention_mask, **gen_kwargs)
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                elapsed_s = max(time.perf_counter() - t0, 1e-6)
 
             gen_ids = out[0, prompt_tokens:]
             completion_tokens = int(gen_ids.shape[0])
@@ -329,6 +353,8 @@ def load_engine(args: argparse.Namespace) -> DihedralServingEngine:
         bits=eff_bits,
         kv_bits=args.kv_bits,
         fused_stats=fused_stats,
+        use_cudagraph=args.cudagraph,
+        max_cache_len=args.max_cache_len,
     )
     print(f"[dihedral-serve] Ready: {json.dumps(engine.health_payload())}", flush=True)
     return engine
@@ -344,6 +370,8 @@ def main() -> None:
     parser.add_argument("--fuse", action="store_true", default=True, help="Fuse QKV & Gate+Up E8P projections (default on)")
     parser.add_argument("--no-fuse", dest="fuse", action="store_false")
     parser.add_argument("--kv-bits", type=int, choices=[2, 3, 16], default=16, help="Optional PackedE8KVCache bit-width")
+    parser.add_argument("--cudagraph", action="store_true", help="Enable CUDA-graph static-cache decode (lowest B=1 latency)")
+    parser.add_argument("--max-cache-len", type=int, default=2048, help="StaticCache max sequence length for --cudagraph")
     parser.add_argument("--device", type=str, default="")
     parser.add_argument("--host", type=str, default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
