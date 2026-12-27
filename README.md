@@ -1,44 +1,50 @@
 # Dihedral-E8
 
-Bit-packed **E₈ lattice quantization** and **fused Triton CUDA decode kernels** (`E8P` / `E8S` / `PackedE8Linear` / `PackedE8KVCache`) for LLM weights and KIVI KV-cache, with **exact RMSNorm gauge-spike folding**, **zero-copy QKV+MLP projection fusion**, **Block-8 Hessian-calibrated `GPTQ + E8P/E8S`**, OpenAI-compatible serving (`dihedral_serve.py`), and NVML-measured NVIDIA **A100-SXM4-80GB (70B)** and **Tesla T4 (8B)** hardware receipts.
+Bit-packed **E₈ lattice quantization** with a **high-bandwidth `DP4A` CUDA C++ decode engine**, **CUDA-graph static-cache decoding**, **`vLLM` custom quantization plugin**, and **fused Triton CUDA kernels** (`E8P` / `E8S` / `PackedE8Linear` / `PackedE8KVCache`) for LLM weights and KIVI KV-cache, with **exact RMSNorm gauge-spike folding**, **zero-copy QKV+MLP projection fusion**, **Block-8 Hessian-calibrated `GPTQ + E8P/E8S`**, OpenAI-compatible serving (`dihedral_serve.py --cudagraph`), and NVML-measured NVIDIA **A100-SXM4-80GB (70B)** and **Tesla T4 (8B)** hardware receipts.
 
-- **Core quantization stack:** `src/dihedral_llm/quant/e8p_codec.py` (2 KiB L1-resident `E8P` + Residual-E₈), `src/dihedral_llm/quant/e8s_codec.py` (`D₄⊕D₄` 1.50-bit / 1.75-bit `E8S`), `src/dihedral_llm/quant/e8p_triton.py` (`BLOCK_N=128` coalesced decode-GEMV + transposed Tensor-Core batched path), `src/dihedral_llm/quant/e8_fused.py` (zero-copy QKV + Gate/Up fusion), `src/dihedral_llm/quant/e8_kv_packed.py` & `e8_kv_triton.py` (real bit-packed `PackedE8KVCache` + fused zero-materialization KV attention), `src/dihedral_llm/quant/e8p_gptq.py` (unified Block-8 Cholesky `GPTQ + E8P/E8S`), and `src/dihedral_llm/quant/e8_packed.py` (`PackedE8Linear`).
-- **Attribution & scope:** Pass 3–5 quantization (`src/dihedral_llm/quant/`) builds on classical E₈ lattice geometry and established quantization methods — Conway–Sloane $O(8)$ decoding (1982), QuIP#-style 2 KiB `E8P` codebooks (Tseng et al., 2024), GPTQ/LDLQ (Frantar et al., 2023), and KIVI KV-cache layout (Liu et al., 2024) — contributing our open-source fused `E8P`/`E8S` Triton CUDA kernels, zero-copy QKV+MLP fusion, real bit-packed `PackedE8KVCache`, unified Block-8 `GPTQ`, and NVML hardware receipts. DihedralCore's original Series A/S priors (Green parity, 14-step clock, 600-cell/folding, and pure-math [Series S10](https://www.dihedralcore.com/series-s10)) live separately in `src/dihedral_llm/geometry/` (Pass 1–2 below).
+- **Core quantization & serving stack:** `src/dihedral_llm/quant/e8p_codec.py` (2 KiB L1-resident `E8P` + Residual-E₈), `src/dihedral_llm/quant/e8s_codec.py` (`D₄⊕D₄` 1.50-bit / 1.75-bit `E8S`), `src/dihedral_llm/quant/csrc/e8p_cuda.cu` & `e8p_cuda.py` (v3 `DP4A` `uint2` 4 KiB LUT + fused warp-shuffle RHT+`int8` CUDA C++ engine reaching `811 GB/s` end-to-end / `960 GB/s` raw on A100), `src/dihedral_llm/quant/e8_cudagraph.py` (`CUDAGraphE8Decoder` over `StaticCache`), `src/dihedral_llm/quant/vllm_e8p.py` (`DihedralE8PConfig` / `DihedralE8PLinearMethod` vLLM plugin), `src/dihedral_llm/quant/e8p_triton.py` (Triton fallback), `src/dihedral_llm/quant/e8_fused.py` (zero-copy QKV + Gate/Up fusion), `src/dihedral_llm/quant/e8_kv_packed.py` & `e8_kv_triton.py` (real bit-packed `PackedE8KVCache` + fused zero-materialization KV attention), `src/dihedral_llm/quant/e8p_gptq.py` (unified Block-8 Cholesky `GPTQ + E8P/E8S`), and `src/dihedral_llm/quant/e8_packed.py` (`PackedE8Linear`).
+- **Attribution & scope:** Pass 3–7 quantization (`src/dihedral_llm/quant/`) builds on classical E₈ lattice geometry and established quantization methods — Conway–Sloane $O(8)$ decoding (1982), QuIP#-style 2 KiB `E8P` codebooks (Tseng et al., 2024), GPTQ/LDLQ (Frantar et al., 2023), and KIVI KV-cache layout (Liu et al., 2024) — contributing our open-source `DP4A` CUDA C++ and Triton `E8P`/`E8S` kernels, CUDA-graph decoder, vLLM quantization plugin, exact RMSNorm gauge-spike folding, zero-copy QKV+MLP fusion, real bit-packed `PackedE8KVCache`, unified Block-8 `GPTQ`, and NVML hardware receipts. DihedralCore's original Series A/S priors (Green parity, 14-step clock, 600-cell/folding, and pure-math [Series S10](https://www.dihedralcore.com/series-s10)) live separately in `src/dihedral_llm/geometry/` (Pass 1–2 below).
 - **License:** Open-source under `AGPL-3.0-or-later` ([`LICENSE`](LICENSE), [`docs/LICENSING.md`](docs/LICENSING.md)). Commercial non-AGPL licenses are available for proprietary products and hosted services.
 
-**Links:** [Interactive Hub & Receipts](https://www.dihedralcore.com/llm/) · [Llama-3.3-70B Pre-Packed Weights (HF)](https://huggingface.co/you-are-ok-enough/Llama-3.3-70B-Dihedral-E8P) · [Live Llama-3.1-8B ZeroGPU Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-llama-arena) · [Qwen2.5-1.5B Adapter Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-arena) · [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md) · [`paper/dihedral_e8_paper.md`](paper/dihedral_e8_paper.md) · [Kaggle Notebook](notebooks/kaggle_e8_quant_bench.ipynb) · [`docs/LICENSING.md`](docs/LICENSING.md) · [Fund GPU Benchmarks (Donate)](https://donate.stripe.com/4gM14ofxP8xVf2a8pU1kA00)
+**Links:** [Interactive Hub & Receipts](https://www.dihedralcore.com/llm/) · [Live Llama-3.1-8B ZeroGPU Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-llama-arena) · [Qwen2.5-1.5B Adapter Arena](https://huggingface.co/spaces/you-are-ok-enough/dihedral-e8-arena) · [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md) · [`paper/dihedral_e8_paper.md`](paper/dihedral_e8_paper.md) · [Kaggle Notebook](notebooks/kaggle_e8_quant_bench.ipynb) · [`docs/LICENSING.md`](docs/LICENSING.md) · [Fund GPU Benchmarks (Donate)](https://donate.stripe.com/4gM14ofxP8xVf2a8pU1kA00)
 
 ---
 
-## Measured Hardware Receipts — Pass 6 (`Llama-3.3-70B-Instruct`, `2× → 1× A100-SXM4-80GB`)
+## Measured Hardware Receipts — Pass 7 (`Llama-3.3-70B-Instruct`, `2× → 1× A100-SXM4-80GB`)
 
-`meta-llama/Llama-3.3-70B-Instruct` (`70.6B` params, `80` layers, `GQA 64/8`, native `bfloat16`, `131.42 GB` FP16/BF16) compressed with **exact RMSNorm folding (`160` norms)** + **Block-8 Cholesky `GPTQ-E8P`** (`128 × 1024` mixed C4 + WikiText-2 calibration with Llama-3 BOS sink, `damp=0.05`, `G=64`, commit `d6f51e5`) and **zero-copy QKV + Gate/Up fusion** (`560 → 320` linears, **`−42.86%` kernel launches & RHT transforms per token**). Total GPU power sampled live via NVML across all active GPUs (`pass6_llama70b_prod.json`):
+`meta-llama/Llama-3.3-70B-Instruct` (`70.6B` params, `80` layers, `GQA 64/8`, native `bfloat16`, `131.42 GB` FP16/BF16) compressed with **exact RMSNorm folding (`160` norms)** + **Block-8 Cholesky `GPTQ-E8P`** (`128 × 1024` mixed C4 + WikiText-2 calibration with Llama-3 BOS sink, `damp=0.05`, `G=64`) and **zero-copy QKV + Gate/Up fusion** (`560 → 320` linears, **`−42.86%` kernel launches & RHT transforms per token**).
 
-| Variant (`Llama-3.3-70B-Instruct`) | GPUs | Alloc VRAM | WikiText-2 PPL (↓) | B=1 tok/s | B=4 tok/s | B=8 tok/s | B=1 Power | **B=1 J/token** | **Δ Energy vs 2× FP16** |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `fp16` baseline (`2× A100-SXM4`) | **2** *(OOMs on 1× 80 GB)* | 131.42 GB | **4.325** | 9.81 | 37.88 | 73.79 | 475.7 W | 48.501 | ref |
-| **`gptq_e8p_4b_fused` (4.25 bpp)** | **1** *(2× fewer GPUs)* | **37.84 GB** *(3.77×)* | **4.868** | 5.81 | **17.52** | **34.63** | **241.3 W** *(−49.3%)* | **41.556** | **−14.3%** |
-| **`gptq_e8p_3b_fused` (3.25 bpp)** | **1** *(2× fewer GPUs)* | **29.89 GB** *(4.92×)* | **6.752** | 6.08 | **17.14** | **33.89** | **234.3 W** *(−50.7%)* | **38.570** | **−20.5%** |
+Pass 7 replaces the eager Triton GEMV with our **v3 `DP4A` CUDA C++ kernel** (`e8p_cuda.cu`: fused 64-pt warp-shuffle FWHT + per-group symmetric `int8` quant, `4 KiB` `uint2` LUT, 5-op SWAR conditional sign-flip, 1-cycle `__dp4a`) plus **full-model CUDA-graph decode** (`e8_cudagraph.py`, commit `0053c17`). On **`1× A100-SXM4-80GB`**, `Llama-3.3-70B-Instruct` now **beats `2× A100 FP16` simultaneously on hardware cost (`−50%` GPUs), speed (`+54.4%` at `B=1`, `+3.9%` at `B=4`), AND measured NVML GPU energy (`−52.0%` / `−53.4%` `J/token` at `B=1`, `−34.0%` at `B=4`)** with **zero PPL regression** (`pass7_llama70b_dp4a_cudagraph.json`, `pass6_llama70b_prod.json`):
 
-### Full Pass 6 Performance Gains & Engineering Highlights
+| Variant & Backend (`Llama-3.3-70B-Instruct`) | GPUs | Alloc VRAM | WikiText-2 PPL (↓) | **B=1 tok/s** | **B=4 tok/s** | B=8 tok/s | **B=1 J/token** *(Δ vs 2× FP16)* | **B=4 J/token** *(Δ vs 2× FP16)* |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fp16` baseline (`2× A100-SXM4`) | **2** *(OOMs on 1× 80 GB)* | 131.42 GB | **4.325** | 9.81 | 37.88 | **73.79** | 48.501 *(ref)* | 12.419 *(ref)* |
+| `gptq_e8p_4b` — Pass 6 Triton Eager | 1 | 37.84 GB | 4.868 | 5.81 | 17.52 | 34.63 | 41.556 *(−14.3%)* | 21.474 *(+72.9%)* |
+| **`gptq_e8p_4b` — Pass 7 `DP4A` CUDA C++** | **1** *(−50% GPUs)* | **37.79 GB** *(3.77×)* | **4.868** *(exact)* | **15.15** *(CUDA-Graph, **+54.4%**)* | **39.34** *(Eager, **+3.9%**)* | 39.62 *(Eager)* | **23.275 (−52.0%)** | **8.196 (−34.0%)** |
+| `gptq_e8p_3b` — Pass 6 Triton Eager | 1 | 29.89 GB | 6.752 | 6.08 | 17.14 | 33.89 | 38.570 *(−20.5%)* | 20.935 *(+68.6%)* |
+| **`gptq_e8p_3b` — Pass 7 `DP4A` CUDA C++** | **1** *(−50% GPUs)* | **29.89 GB** *(4.92×)* | **6.752** *(exact)* | **14.58** *(CUDA-Graph, **+48.6%**)* | **32.00** *(Eager)* | 33.59 *(Eager)* | **22.599 (−53.4%)** | **8.702 (−29.9%)** |
 
-- **2× to 4× GPU rental savings (real hardware consolidation):** Drops `Llama-3.3-70B-Instruct` from `2× 80 GB A100-SXM4` (`$4.38/hr` Secure Cloud) to **`1× 80 GB A100-SXM4` (`$2.19/hr`, −50% GPU spend)** — and both `37.84 GB` (4-bit) and `29.89 GB` (3-bit) also fit inside a **single 48 GB GPU** (`1× L40S` / `RTX 6000 Ada` at `$1.09/hr` = **−75% GPU rental** vs `2× A100`) with `10–18 GB` left for KV cache.
-- **Real measured GPU power & electricity reduction:** Cuts live GPU draw roughly in half (`475.7 W → 241.3 W` / `234.3 W`, **−49.3% / −50.7%**) and cuts real measured energy per token by **−14.3%** (`4-bit`) and **−20.5%** (`3-bit`) at `B=1` (`11.08 / 10.87 J/tok` at `B=8`, `~3.02–3.08 Wh/1K tokens`).
+*(At `B=1`, `DP4A` Eager hits `13.03 tok/s` / `24.02 J/tok` on 4-bit and `13.23 tok/s` / `22.78 J/tok` on 3-bit, while CUDA-Graph eliminates Python launch overhead to reach `15.15` / `14.58 tok/s` (`2.61×` / `2.40×` faster than Pass 6 Triton). At `B=4/8`, Eager + `DynamicCache` outperforms `StaticCache` CUDA-Graph (`39.34` vs `32.71 tok/s` at `B=4`) because HF `StaticCache` SDPA scans all `1024` padded cache positions on every step. At `B=8` Eager, 4-bit runs at `6.64 J/tok` (`263.2 W`, within `+3.3%` of `2× A100 FP16`'s `6.43 J/tok` on half the GPUs).)*
+
+### Full Pass 6–7 Performance Gains & Engineering Highlights
+
+- **Beats `2× A100 FP16` on cost, speed, AND energy simultaneously:** Moves `Llama-3.3-70B-Instruct` off `2× A100-SXM4-80GB` (`$4.38/hr`) onto **`1× A100-SXM4-80GB` (`$2.19/hr`, −50% GPU spend)** while running **`+54.4%` faster at `B=1` (`15.15` vs `9.81 tok/s`)**, **`+3.9%` faster at `B=4` (`39.34` vs `37.88 tok/s`)**, and cutting measured NVML GPU energy by **`−52.0%` (`4-bit`) / `−53.4%` (`3-bit`) at `B=1`** and **`−34.0%` / `−29.9%` at `B=4`**. Both `37.79 GB` (4-bit) and `29.89 GB` (3-bit) also fit inside a **single 48 GB GPU** (`1× L40S` / `RTX 6000 Ada`, `−75%` GPU rental vs `2× A100`) with `10–18 GB` free for KV cache.
+- **High-bandwidth `DP4A` CUDA C++ kernel (`3.19×` faster than Triton, `1.83×` faster than cuBLAS FP16 at `M=1`):** Across all 80 layers of `Llama-3.3-70B` (`M=1`, `bf16`, incl. fused warp-shuffle RHT + `int8` quant + split-K reduction), the v3 `DP4A` kernel finishes in **`50.0 ms`** (`4-bit`, `20.0 tok/s` ceiling; `gate_up_fused` `0.308 ms` = `810.7 GB/s`, `1.99×` faster than cuBLAS FP16; `down_proj` `0.176 ms` = `710.3 GB/s`, `1.78×` faster than FP16) vs `159.2 ms` Triton and `91.2 ms` cuBLAS FP16, with **zero WikiText-2 PPL loss** (`4.8676` and `6.7521` exact match to 4 decimals vs BF16 calibration).
 - **Exact RMSNorm gauge-spike discovery (`900×` RTN PPL rescue):** Meta's `Llama-3.3-70B-Instruct` pairs near-zero RMSNorm weights (`6.94×10⁻⁶` in L0, `6.6×10⁻⁴` in L33) with massive `92.0–125.5` linear columns, blowing up 64-element group scales by `1,000×–5,000×` (`7,281.43` pre-fold 4-bit RTN PPL). Exact folding (`RMSNorm(x; γ) @ Wᵀ = RMSNorm(x; 1) @ (W·γ)ᵀ`, `160` norms folded) drops `L0 v_proj` max **`92.0 → 0.018` (`5,111×`)**, `L33 gate_proj` **`125.5 → 0.101` (`1,243×`)**, layer-0 4-bit RTN error **`138.1% → 8.03%`**, and full-model 4-bit RTN PPL **`7,281.43 → 8.093` (`900×` lower)** before GPTQ brings it down to **`4.868`**. Folded norms reset automatically on `load_packed_e8_layers` + `install_submodules`.
-- **Clean verified generation on both 4-bit & 3-bit:** Both bundles pass all three held-out coding & arithmetic prompts cleanly in English (`fwht_numpy` normalized in-place FWHT + unit test, O(1) thread-safe doubly-linked `LRUCache` without `OrderedDict`, and exact step-by-step `muffin_math` `96 − 45 = 51`, `7` boxes, `2` left over).
-- **4.1× faster offline calibration & `2.28×` faster A100 `B=4` decode:** Bit-exact Triton encoder `encode_e8p_16bit_triton` (`31.6×` faster than PyTorch: `0.16 ms` vs `5.17 ms`, `max_dq=0.0`) + batched block-8 diagonal inversion cut 70B layer packing from `87.4s → 21.5s`; routing Ampere+ `M >= 2` to coalesced `e8p_dequant_t_triton` + cuBLAS Tensor Cores jumped 70B `B=4` from `7.67 → 17.52 tok/s` (`2.28×`).
+- **Clean verified generation on both 4-bit & 3-bit (under `DP4A` + CUDA-Graph):** Both bundles pass all three held-out coding & arithmetic prompts cleanly in English (`fwht_numpy` normalized in-place FWHT, O(1) thread-safe doubly-linked `LRUCache` without `OrderedDict`, and exact step-by-step `muffin_math` `96 − 45 = 51`).
+- **4.1× faster offline calibration & `vLLM` quantization plugin:** Bit-exact Triton encoder `encode_e8p_16bit_triton` (`31.6×` faster than PyTorch: `0.16 ms` vs `5.17 ms`, `max_dq=0.0`) + batched block-8 diagonal inversion cut 70B layer packing from `87.4s → 21.5s`. `src/dihedral_llm/quant/vllm_e8p.py` exposes `DihedralE8PConfig` & `DihedralE8PLinearMethod` (`11/11` live A100 kernel & plugin parity tests passed).
 - **70B GQA (`64/8`) real bit-packed KV-cache (`kv_attn_gqa`):** Cuts real GPU KV memory from `128.0 MB/layer → 21.06 MB` at `32K` context (**`6.08×`** cut at 2-bit; `29.05 MB` = **`4.41×`** at 3-bit) with flat `0.77 ms` decode latency from `1K → 16K` and a flatter `16K → 32K` slope (`+0.27 ms` vs FP16 SDPA `+0.31 ms`).
 
 ### Why Choose This Build?
 
-| Priority | Why Dihedral-E₈ `GPTQ-E8P` Fits | Which Variant to Pick |
+| Priority | Why Dihedral-E₈ `GPTQ-E8P` + `DP4A` Fits | Which Variant / Mode to Pick |
 |---|---|---|
-| **Cut 70B hardware cost by 50–75%** | Moves `Llama-3.3-70B-Instruct` off multi-GPU NVLink nodes (`2× A100`) onto **one 80 GB or 48 GB GPU** with zero multi-GPU tensor-parallel overhead. | **`e8p_4b_gptq`** (`37.84 GB`) for best coding/reasoning quality; **`e8p_3b_gptq`** (`29.89 GB`) for maximum KV-cache headroom on 48 GB GPUs. |
-| **Lower real Watts & electricity (`J/tok`)** | Consolidating `2 → 1` GPU cuts live power by **~50%** and real measured `J/token` by **−14.3% to −20.5%** at `B=1` on A100 (**−36.8% to −37.4%** on 8B T4). | **`e8p_3b_gptq`** (`234.3 W`, `38.57 J/tok`, `−20.5%`). |
-| **Higher 8D lattice fidelity at 2–4 bits** | 2 KiB L1-resident E₈ sphere-packing geometry beats matched RHT-scalar quantization by **−30% to −57%** excess PPL across 2–4 bits and pairs natively with `6.08×` bit-packed `PackedE8KVCache`. | Both `4-bit` and `3-bit` use the same 2 KiB L1 LUT + zero-copy fused QKV/MLP engine. |
-| **Clean, reproducible PyTorch/Triton stack** | No C++ extension build failures — pure Python + Triton kernels, drop-in `dihedral_serve.py` OpenAI API, auto-applied RMSNorm folding, and full JSON receipts. | `pip install git+https://github.com/Coolgrey6/dihedral-llm.git` |
+| **Cut 70B GPU spend 50–75% AND beat `2× A100 FP16` speed** | Moves `Llama-3.3-70B-Instruct` off `2× A100` onto **`1× A100` (`−50%` GPUs)** while running **`+54.4%` faster at `B=1` (`15.15 tok/s`)** and **`+3.9%` faster at `B=4` (`39.34 tok/s`)** — or fits on a single 48 GB GPU (`−75%` rental). | **`e8p_4b_gptq`** (`37.79 GB`, PPL `4.868`) with `--cudagraph` for `B=1` interactive latency or Eager for `B=4..8` batching. |
+| **Slash real GPU electricity (`J/token`) in half** | Cuts NVML-measured `J/token` by **`−52.0%` (`4-bit`) to `−53.4%` (`3-bit`)** at `B=1` and **`−34.0%` / `−29.9%`** at `B=4` on A100 (**−36.8% to −37.4%** on 8B T4). | **`e8p_3b_gptq`** (`29.89 GB`, `22.60 J/tok`, `−53.4%`) for lowest energy & maximum 48 GB KV-cache headroom. |
+| **Higher 8D lattice fidelity at 2–4 bits** | 2 KiB L1-resident E₈ sphere-packing geometry beats matched RHT-scalar quantization by **−30% to −57%** excess PPL across 2–4 bits and pairs natively with `6.08×` bit-packed `PackedE8KVCache`. | Both `4-bit` and `3-bit` share the same `4 KiB` `DP4A` LUT + zero-copy fused QKV/MLP engine. |
+| **Drop-in OpenAI API + `vLLM` plugin** | Auto-JIT compiles `e8p_cuda.cu` on first call (clean Triton fallback if `nvcc` is unavailable), includes `dihedral_serve.py --cudagraph`, `vllm_e8p.py`, and auto-applied RMSNorm folding. | `pip install git+https://github.com/Coolgrey6/dihedral-llm.git` |
 
-*Honest trade-off (when NOT to choose this build yet):* Because inference currently runs through eager PyTorch + Triton without CUDA-graph capture or a `vLLM` PagedAttention C++ backend, single-stream decode is `5.81–6.08 tok/s` (`B=1`, `34.6 tok/s` at `B=8`) vs `9.81 tok/s` (`B=1`) on `2× A100 FP16` — or faster in mature C++ runtimes like `vLLM` AWQ/Marlin or `llama.cpp` GGUF. Pick this build if you want **single-GPU 70B consolidation (`−50%` to `−75%` hardware cost), `−14%` to `−20%` single-stream `J/token` savings, and an open Triton E₈ lattice stack**; contact us below if you need commercial CUDA-graph / `vLLM` integration.
+*Honest trade-offs:* At larger batch sizes (`B >= 8`), `2× A100 FP16` (`73.79 tok/s`) still outpaces single-GPU `e8p_4b` (`39.62 tok/s`) because `M=8` currently stays on the `DP4A` GEMV kernel before switching to `e8p_dequant_t_cuda` + Tensor Cores at `M > 8`; tuning the Tensor-Core crossover to `M >= 6` and integrating paged attention into `vLLM` will lift high-batch throughput further. Likewise, `CUDAGraphE8Decoder` currently targets `B=1` interactive decode (`+16.3%` over Eager) while Eager + `DynamicCache` wins `B >= 4` because HF `StaticCache` attends over the full padded `max_cache_len`.
 
 ---
 
@@ -128,17 +134,28 @@ from dihedral_llm.quant import pack_model_linear_weights
 stats = pack_model_linear_weights(model, bits=3, group_size=64, codec="e8p", fuse_projections=True)
 ```
 
-Serve any packed model behind an OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/completions`, `/health`):
+Serve any packed model behind an OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/completions`, `/health`) with the `DP4A` CUDA C++ kernel and optional `B=1` CUDA-graph capture:
 
 ```bash
-python3 scripts/dihedral_serve.py --model meta-llama/Llama-3.1-8B-Instruct --bits 3 --fuse --kv-bits 2 --port 8000
+python3 scripts/dihedral_serve.py --model meta-llama/Llama-3.1-8B-Instruct --bits 3 --fuse --cudagraph --port 8000
+```
+
+Or register the `vLLM` quantization plugin (`quantization="dihedral_e8p"`):
+
+```python
+from dihedral_llm.quant.vllm_e8p import register_vllm_dihedral_e8p
+
+register_vllm_dihedral_e8p()
 ```
 
 Verify and reproduce benchmarks:
 
 ```bash
-# Run test suite (49 local + 31 CUDA Triton tests)
+# Run test suite (local + CUDA DP4A/Triton tests)
 python -m pytest tests/test_e8_quant.py tests/test_e8_packed.py tests/test_e8p_kernel.py tests/test_e8p_gptq.py tests/test_e8s_codec.py tests/test_pass5.py -q
+
+# Pass 7: DP4A CUDA C++ microbench (vs Triton & cuBLAS FP16) + end-to-end 70B Eager & CUDA-Graph NVML receipts
+python3 scripts/bench_e8p_cuda_kernel.py --mode all --model meta-llama/Llama-3.3-70B-Instruct --hf-packed-repo <your-packed-repo> --bits 4 3 --out pass7_llama70b_dp4a_cudagraph.json
 
 # Pass 5 Pillar 1 & 2: Fused QKV+MLP (NVML Watts & J/tok) + Real PackedE8KVCache + Fused KV Attention
 python3 scripts/bench_pass5.py --model meta-llama/Llama-3.1-8B-Instruct --modes fusion kv kv_attn --bits 3 4 --out pass5_llama8b.json
@@ -155,13 +172,13 @@ python scripts/bench_e8_quant.py --mode weights --model Qwen/Qwen2.5-1.5B-Instru
 python scripts/bench_e8_quant.py --mode kv --model Qwen/Qwen2.5-1.5B-Instruct --bits 2 3 4 --kv-layout per_channel --k-group-size 32 --sink-tokens 4 --gsm8k-n 200
 ```
 
-**Real next milestones:** CUDA-graph capture for `PackedE8Linear` and short-context `packed_e8p_kv_attention` (closing the eager-Python decode floor on 70B A100/H100), end-to-end `vLLM`/FlashAttention backend integration, and `Qwen2.5-Coder-32B` / `DeepSeek-R1-Distill-32B` production bundles.
+**Real next milestones:** Full `vLLM` PagedAttention end-to-end serving benchmarks (lifting `B >= 8` throughput via paged KV + Tensor-Core crossover tuning at `M >= 6`), standalone unquantized-head (`embed_tokens`/`lm_head`) bundle export for ~10-second cold starts without pulling the base BF16 shards, short-context CUDA-graph `packed_e8p_kv_attention`, and `Qwen2.5-Coder-32B` / `DeepSeek-R1-Distill-32B` bundles.
 
 ---
 
 ## Support Open-Source GPU Benchmarks
 
-All code, benchmark harnesses, and pre-packed model downloads remain **free and open**. If these Triton CUDA kernels or receipts help your research or lower your GPU spend, you can make a voluntary contribution to fund cloud A100/H100 benchmarks (`Llama-3.3-70B`, `Qwen2.5-Coder-32B`, and CUDA-graph KV-cache fusion):
+The open-source kernel stack, quantization tooling, benchmark harnesses, and small-model demos remain **free and open**. If these `DP4A` CUDA / Triton kernels or hardware receipts help your research or lower your GPU spend, you can make a voluntary contribution to fund cloud A100/H100 benchmarks (`Llama-3.3-70B`, `Qwen2.5-Coder-32B`, and `vLLM` PagedAttention integration):
 
 - **Donate (Choose Any Amount via Stripe):** https://donate.stripe.com/4gM14ofxP8xVf2a8pU1kA00
 

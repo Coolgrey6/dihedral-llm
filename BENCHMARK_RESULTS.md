@@ -369,7 +369,61 @@ All 560 packed linear layers fuse zero-copy into 320 modules (`80` QKV + `80` Ga
 
 *Note:* Across all `80` layers of `Llama-3.3-70B` at `32K` context, real bit-packed `PackedE8KVCache` slashes KV VRAM from **`10.24 GB → 1.68 GB`** (`2-bit`, `6.08×`) or **`2.32 GB`** (`3-bit`, `4.41×`). Latency stays completely flat at `~0.77 ms` from `1K → 16K` (eager-Python launch floor) and grows slower than FP16 SDPA from `16K → 32K` (`+0.268 ms` vs `+0.307 ms`).
 
-### 8.4 Pre-Packed Hugging Face Release & Offline Speedups
+### 8.4 Pre-Packed Bundle Architecture & Offline Speedups
 
-- **Hugging Face Repo (`you-are-ok-enough/Llama-3.3-70B-Dihedral-E8P`):** `e8p_4b_gptq/e8p_layers.safetensors` (`36.36 GB`), `e8p_3b_gptq/e8p_layers.safetensors` (`27.81 GB`), auto-reset `e8p_manifest.json` (`rmsnorm_folded: true`), `LICENSE`, `USE_POLICY.md`, and complete JSON receipts.
+- **Pre-Packed 70B Checkpoint Bundles (Private Commercial Repository):** `e8p_4b_gptq/e8p_layers.safetensors` (`36.36 GB`), `e8p_3b_gptq/e8p_layers.safetensors` (`27.81 GB`), auto-reset `e8p_manifest.json` (`rmsnorm_folded: true`), `LICENSE`, `USE_POLICY.md`, and complete JSON receipts.
 - **Offline Packing Speedup:** Bit-exact Triton encoder `encode_e8p_16bit_triton` (`31.6×` faster than PyTorch on A100: `0.16 ms` vs `5.17 ms`, `0.0` max diff) + batched `_preinvert_block8_diag` cut 70B layer packing from `87.4s → 21.5s` (`4.1×`), completing `128 × 1024` 70B calibration in `52.6 min` (4-bit) / `54.0 min` (3-bit) on `1× A100`.
+
+---
+
+## 9. Pass 7: High-Bandwidth `DP4A` CUDA C++ `E8P` Kernel, CUDA-Graph Decode & vLLM Plugin (`Llama-3.3-70B-Instruct`, `1× A100-SXM4-80GB`, commit `0053c17`)
+
+Full receipts (`pass7_llama70b_dp4a_cudagraph.json`) evaluating our custom CUDA C++ `E8P` decode engine (`src/dihedral_llm/quant/csrc/e8p_cuda.cu`, `src/dihedral_llm/quant/e8p_cuda.py`), full-model CUDA-graph static-cache decoder (`src/dihedral_llm/quant/e8_cudagraph.py`), and `vLLM` custom quantization plugin (`src/dihedral_llm/quant/vllm_e8p.py`) on `1× NVIDIA A100-SXM4-80GB` (`US-MD-1`, native `bfloat16`, NVML `GPUPowerSampler`), loading the Pass 6 RMSNorm-folded `Llama-3.3-70B-Instruct` bundles directly.
+
+### 9.1 Kernel Architecture (`e8p_cuda.cu` v3 `DP4A`)
+
+- **Fused warp-shuffle FWHT + `int8` quantization (`rht64_quant_i8_kernel`, ~8 µs):** Applies the 64-point normalized Walsh-Hadamard transform in warp registers (`__shfl_xor_sync`) and symmetrically quantizes each 64-element activation group to `int8` + `fp32` scale.
+- **Low-bank-conflict `4 KiB` `uint2` LUT (`s_lut[512]` + `2 KiB` `s_root[256]`):** Packs 8 signed 8-bit E₈ lattice coordinates (`2×` integers) into a single `64-bit` `uint2` word, halving shared-memory bank conflicts vs 128-bit FP16 LUTs.
+- **Branchless 5-op SWAR conditional sign-flip + 1-cycle `__dp4a`:** Flips all 4 signed bytes in a `uint32_t` lane via `(m ^ (ones * 0xFF)) + ones` (`ones = (s4 * 0x00204081u) & 0x01010101u`), computes 8th-bit parity via 1-cycle `__popc`, and accumulates 4 multiply-adds per instruction via `__dp4a` across `M = 1..8` (`BLOCK_N=256`, A100-tuned `split_k`). Batches `M > 8` dispatch to coalesced `e8p_dequant_t_cuda` + cuBLAS Tensor Cores.
+- **Parity verified (`11/11` CUDA tests passed in `tests/test_e8p_kernel.py`):** Matches reference `E8P` decoding across `fp16`/`bf16`, `bits=2, 3, 4`, `M=1..16`, `PackedE8Linear`, and `DihedralE8PLinearMethod`.
+
+### 9.2 Single-Layer 70B Microbenchmark (`1× A100-SXM4-80GB`, `bf16`, incl. RHT + `int8` Quant + Split-K Reduction)
+
+| Batch | Layer (`N × K`) | Bits | Weight MB | cuBLAS FP16 (ms) | Pass 6 Triton (ms) | **Pass 7 `DP4A` CUDA (ms)** | Effective BW | Speedup vs Triton | Speedup vs FP16 |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `M=1` | `o_proj` (`8192×8192`) | 4 / 3 | 34.0 / 26.0 | 0.0979 | 0.1705 / 0.1458 | **0.0660 / 0.0586** | 539.8 / 464.9 GB/s | **2.58× / 2.49×** | **1.48× / 1.67×** |
+| `M=1` | `qkv_fused` (`10240×8192`) | 4 / 3 | 42.5 / 32.5 | 0.1182 | 0.1989 / 0.1910 | **0.0749 / 0.0749** | 594.8 / 454.8 GB/s | **2.66× / 2.55×** | **1.58× / 1.58×** |
+| `M=1` | `gate_up_fused` (`57344×8192`) | 4 / 3 | 238.0 / 182.0 | 0.6117 | 1.0524 / 0.9945 | **0.3078 / 0.3259** | **810.7** / 585.6 GB/s | **3.42× / 3.05×** | **1.99× / 1.88×** |
+| `M=1` | `down_proj` (`8192×28672`) | 4 / 3 | 119.0 / 91.0 | 0.3125 | 0.5688 / 0.5312 | **0.1757 / 0.1789** | **710.3** / 533.3 GB/s | **3.24× / 2.97×** | **1.78× / 1.75×** |
+| **`M=1`** | **80-Layer Linear Sum** | **4 / 3** | — | **91.22 ms** | **159.25 / 149.00 ms** | **49.95 / 51.06 ms** *(20.0 / 19.6 tok/s ceiling)* | — | **3.19× / 2.92×** | **1.83× / 1.79×** |
+| **`M=4`** | **80-Layer Linear Sum** | **4 / 3** | — | **91.85 ms** | **216.25 / 218.76 ms** | **85.21 / 107.74 ms** *(46.9 / 37.1 tok/s ceiling)* | — | **2.54× / 2.03×** | **1.08×** / 0.85× |
+
+*(Pure `DP4A` GEMV kernel bandwidth excluding activation quant & split-K reduction peaked at `959.5 GB/s` on `gate_up_fused`, `25.2 tok/s` raw linear ceiling.)*
+
+### 9.3 End-to-End `Llama-3.3-70B-Instruct` (`1× A100` `DP4A` + CUDA-Graph vs Pass 6 Triton vs `2× A100 FP16`)
+
+Both `e8p_4b_gptq` and `e8p_3b_gptq` reproduced their exact BF16 calibration WikiText-2 perplexities to 4 decimal places (**`4.8676`** and **`6.7521`**) under `DP4A` `int8` activation quantization with `3/3` clean English generation samples (`fwht_numpy`, `lru_cache`, `muffin_math`):
+
+| Variant & Backend | GPUs | Alloc VRAM | WikiText-2 PPL (↓) | Batch | tok/s | Avg Power (W) | **J/token** | Wh/1K tok | **Δ Speed vs 2× FP16** | **Δ Energy vs 2× FP16** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fp16` baseline | **2** | 131.42 GB | **4.325** | `B=1` | 9.81 | 475.7 W | 48.501 | 13.473 | ref | ref |
+| `fp16` baseline | **2** | 131.42 GB | **4.325** | `B=4` | 37.88 | 470.4 W | 12.419 | 3.450 | ref | ref |
+| `fp16` baseline | **2** | 131.42 GB | **4.325** | `B=8` | **73.79** | 474.4 W | **6.429** | 1.786 | ref | ref |
+| **`gptq_e8p_4b` (`DP4A` CUDA-Graph)** | **1** | **37.79 GB** | **4.8676** | **`B=1`** | **15.15** | 352.6 W | **23.275** | **6.465** | **+54.4% FASTER** | **−52.0%** |
+| `gptq_e8p_4b` (`DP4A` Eager) | 1 | 37.79 GB | 4.8676 | `B=1` | 13.03 | 313.0 W | 24.021 | 6.672 | +32.8% FASTER | −50.5% |
+| **`gptq_e8p_4b` (`DP4A` Eager)** | **1** | **37.79 GB** | **4.8676** | **`B=4`** | **39.34** | 322.5 W | **8.196** | **2.277** | **+3.9% FASTER** | **−34.0%** |
+| `gptq_e8p_4b` (`DP4A` CUDA-Graph) | 1 | 37.79 GB | 4.8676 | `B=4` | 32.71 | 329.5 W | 10.073 | 2.798 | −13.6% | −18.9% |
+| **`gptq_e8p_4b` (`DP4A` Eager)** | **1** | **37.79 GB** | **4.8676** | **`B=8`** | **39.62** | **263.2 W** | **6.642** | **1.845** | −46.3% | +3.3% *(−40.1% vs Triton)* |
+| `gptq_e8p_4b` (`DP4A` CUDA-Graph) | 1 | 37.79 GB | 4.8676 | `B=8` | 32.33 | 282.8 W | 8.749 | 2.430 | −56.2% | +36.1% |
+| **`gptq_e8p_3b` (`DP4A` CUDA-Graph)** | **1** | **29.89 GB** | **6.7521** | **`B=1`** | **14.58** | 329.5 W | **22.599** | **6.278** | **+48.6% FASTER** | **−53.4%** |
+| `gptq_e8p_3b` (`DP4A` Eager) | 1 | 29.89 GB | 6.7521 | `B=1` | 13.23 | 301.4 W | 22.783 | 6.329 | +34.9% FASTER | −53.0% |
+| **`gptq_e8p_3b` (`DP4A` Eager)** | **1** | **29.89 GB** | **6.7521** | **`B=4`** | **32.00** | 278.5 W | **8.702** | **2.417** | −15.5% | **−29.9%** |
+| `gptq_e8p_3b` (`DP4A` CUDA-Graph) | 1 | 29.89 GB | 6.7521 | `B=4` | 27.38 | 287.6 W | 10.503 | 2.917 | −27.7% | −15.4% |
+| **`gptq_e8p_3b` (`DP4A` Eager)** | **1** | **29.89 GB** | **6.7521** | **`B=8`** | **33.59** | **238.6 W** | **7.102** | **1.973** | −54.5% | +10.5% *(−34.6% vs Triton)* |
+| `gptq_e8p_3b` (`DP4A` CUDA-Graph) | 1 | 29.89 GB | 6.7521 | `B=8` | 28.15 | 255.3 W | 9.069 | 2.519 | −61.9% | +41.1% |
+
+### 9.4 Honest Engineering Insights from Pass 7
+
+1. **Why CUDA-Graph wins `B=1` while Eager wins `B=4/8`:** At `B=1`, eager PyTorch dispatch overhead across 80 layers (`~12.6 ms/step`) is eliminated by `CUDAGraphE8Decoder` (`13.03 → 15.15 tok/s`, `+16.3%`). At `B=4/8`, Hugging Face's `StaticCache` (`max_cache_len=1024`) forces SDPA to scan all `1,024` padded KV slots on every decode token, whereas Eager `DynamicCache` attends only to the live `~100–200` tokens — making Eager faster (`39.34` vs `32.71 tok/s` at `B=4`). Replacing HF `StaticCache` with paged attention (`vLLM`) solves both simultaneously.
+2. **Why `B=8` plateaus near `B=4`:** `e8p_cuda.py` routes `M <= 8` to the `DP4A` GEMV kernel (which loops serially over `M` rows per tile) and switches to `e8p_dequant_t_cuda` + cuBLAS Tensor Cores at `M > 8`. Lowering that crossover to `M >= 6` is the next clear high-batch speedup.
+3. **Zero PPL penalty from `int8` activation quant:** Per-group (`G=64`) symmetric `int8` activation quantization after the 64-point Walsh-Hadamard transform (which Gaussianizes activation outliers) caused **0.0000 WikiText-2 PPL drift** on both 4-bit (`4.8676`) and 3-bit (`6.7521`) 70B models.

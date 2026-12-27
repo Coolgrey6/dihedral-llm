@@ -1,0 +1,490 @@
+{
+  "gpu": "NVIDIA A100-SXM4-80GB",
+  "dtype": "bf16",
+  "cuda_ext_available": true,
+  "triton_available": true,
+  "microbench": [
+    {
+      "m": 1,
+      "layer": "o_proj",
+      "n": 8192,
+      "k": 8192,
+      "bits": 4,
+      "weight_mb": 34.0,
+      "fp16_ms": 0.0979,
+      "triton_ms": 0.1705,
+      "cuda_ms": 0.066,
+      "cuda_bw_gbs": 539.8,
+      "speedup_vs_triton": 2.581,
+      "speedup_vs_fp16": 1.483
+    },
+    {
+      "m": 1,
+      "layer": "o_proj",
+      "n": 8192,
+      "k": 8192,
+      "bits": 3,
+      "weight_mb": 26.0,
+      "fp16_ms": 0.0979,
+      "triton_ms": 0.1458,
+      "cuda_ms": 0.0586,
+      "cuda_bw_gbs": 464.9,
+      "speedup_vs_triton": 2.486,
+      "speedup_vs_fp16": 1.67
+    },
+    {
+      "m": 1,
+      "layer": "qkv_fused",
+      "n": 10240,
+      "k": 8192,
+      "bits": 4,
+      "weight_mb": 42.5,
+      "fp16_ms": 0.1182,
+      "triton_ms": 0.1989,
+      "cuda_ms": 0.0749,
+      "cuda_bw_gbs": 594.8,
+      "speedup_vs_triton": 2.655,
+      "speedup_vs_fp16": 1.578
+    },
+    {
+      "m": 1,
+      "layer": "qkv_fused",
+      "n": 10240,
+      "k": 8192,
+      "bits": 3,
+      "weight_mb": 32.5,
+      "fp16_ms": 0.1182,
+      "triton_ms": 0.191,
+      "cuda_ms": 0.0749,
+      "cuda_bw_gbs": 454.8,
+      "speedup_vs_triton": 2.549,
+      "speedup_vs_fp16": 1.578
+    },
+    {
+      "m": 1,
+      "layer": "gate_up_fused",
+      "n": 57344,
+      "k": 8192,
+      "bits": 4,
+      "weight_mb": 238.0,
+      "fp16_ms": 0.6117,
+      "triton_ms": 1.0524,
+      "cuda_ms": 0.3078,
+      "cuda_bw_gbs": 810.7,
+      "speedup_vs_triton": 3.419,
+      "speedup_vs_fp16": 1.987
+    },
+    {
+      "m": 1,
+      "layer": "gate_up_fused",
+      "n": 57344,
+      "k": 8192,
+      "bits": 3,
+      "weight_mb": 182.0,
+      "fp16_ms": 0.6117,
+      "triton_ms": 0.9945,
+      "cuda_ms": 0.3259,
+      "cuda_bw_gbs": 585.6,
+      "speedup_vs_triton": 3.052,
+      "speedup_vs_fp16": 1.877
+    },
+    {
+      "m": 1,
+      "layer": "down_proj",
+      "n": 8192,
+      "k": 28672,
+      "bits": 4,
+      "weight_mb": 119.0,
+      "fp16_ms": 0.3125,
+      "triton_ms": 0.5688,
+      "cuda_ms": 0.1757,
+      "cuda_bw_gbs": 710.3,
+      "speedup_vs_triton": 3.238,
+      "speedup_vs_fp16": 1.779
+    },
+    {
+      "m": 1,
+      "layer": "down_proj",
+      "n": 8192,
+      "k": 28672,
+      "bits": 3,
+      "weight_mb": 91.0,
+      "fp16_ms": 0.3125,
+      "triton_ms": 0.5312,
+      "cuda_ms": 0.1789,
+      "cuda_bw_gbs": 533.3,
+      "speedup_vs_triton": 2.969,
+      "speedup_vs_fp16": 1.746
+    },
+    {
+      "m": 4,
+      "layer": "o_proj",
+      "n": 8192,
+      "k": 8192,
+      "bits": 4,
+      "weight_mb": 34.0,
+      "fp16_ms": 0.0988,
+      "triton_ms": 0.2363,
+      "cuda_ms": 0.1324,
+      "cuda_bw_gbs": 269.3,
+      "speedup_vs_triton": 1.785,
+      "speedup_vs_fp16": 0.746
+    },
+    {
+      "m": 4,
+      "layer": "o_proj",
+      "n": 8192,
+      "k": 8192,
+      "bits": 3,
+      "weight_mb": 26.0,
+      "fp16_ms": 0.0988,
+      "triton_ms": 0.2393,
+      "cuda_ms": 0.1706,
+      "cuda_bw_gbs": 159.8,
+      "speedup_vs_triton": 1.403,
+      "speedup_vs_fp16": 0.579
+    },
+    {
+      "m": 4,
+      "layer": "qkv_fused",
+      "n": 10240,
+      "k": 8192,
+      "bits": 4,
+      "weight_mb": 42.5,
+      "fp16_ms": 0.121,
+      "triton_ms": 0.2787,
+      "cuda_ms": 0.1308,
+      "cuda_bw_gbs": 340.6,
+      "speedup_vs_triton": 2.13,
+      "speedup_vs_fp16": 0.925
+    },
+    {
+      "m": 4,
+      "layer": "qkv_fused",
+      "n": 10240,
+      "k": 8192,
+      "bits": 3,
+      "weight_mb": 32.5,
+      "fp16_ms": 0.121,
+      "triton_ms": 0.2834,
+      "cuda_ms": 0.1719,
+      "cuda_bw_gbs": 198.3,
+      "speedup_vs_triton": 1.649,
+      "speedup_vs_fp16": 0.704
+    },
+    {
+      "m": 4,
+      "layer": "gate_up_fused",
+      "n": 57344,
+      "k": 8192,
+      "bits": 4,
+      "weight_mb": 238.0,
+      "fp16_ms": 0.6196,
+      "triton_ms": 1.4256,
+      "cuda_ms": 0.5248,
+      "cuda_bw_gbs": 475.6,
+      "speedup_vs_triton": 2.717,
+      "speedup_vs_fp16": 1.181
+    },
+    {
+      "m": 4,
+      "layer": "gate_up_fused",
+      "n": 57344,
+      "k": 8192,
+      "bits": 3,
+      "weight_mb": 182.0,
+      "fp16_ms": 0.6196,
+      "triton_ms": 1.4506,
+      "cuda_ms": 0.6758,
+      "cuda_bw_gbs": 282.4,
+      "speedup_vs_triton": 2.147,
+      "speedup_vs_fp16": 0.917
+    },
+    {
+      "m": 4,
+      "layer": "down_proj",
+      "n": 8192,
+      "k": 28672,
+      "bits": 4,
+      "weight_mb": 119.0,
+      "fp16_ms": 0.3087,
+      "triton_ms": 0.7625,
+      "cuda_ms": 0.2771,
+      "cuda_bw_gbs": 450.4,
+      "speedup_vs_triton": 2.752,
+      "speedup_vs_fp16": 1.114
+    },
+    {
+      "m": 4,
+      "layer": "down_proj",
+      "n": 8192,
+      "k": 28672,
+      "bits": 3,
+      "weight_mb": 91.0,
+      "fp16_ms": 0.3087,
+      "triton_ms": 0.7612,
+      "cuda_ms": 0.3285,
+      "cuda_bw_gbs": 290.5,
+      "speedup_vs_triton": 2.317,
+      "speedup_vs_fp16": 0.94
+    },
+    {
+      "m": 8,
+      "layer": "o_proj",
+      "n": 8192,
+      "k": 8192,
+      "bits": 4,
+      "weight_mb": 34.0,
+      "fp16_ms": 0.0992,
+      "triton_ms": 0.2413,
+      "cuda_ms": 0.2226,
+      "cuda_bw_gbs": 160.1,
+      "speedup_vs_triton": 1.084,
+      "speedup_vs_fp16": 0.445
+    },
+    {
+      "m": 8,
+      "layer": "o_proj",
+      "n": 8192,
+      "k": 8192,
+      "bits": 3,
+      "weight_mb": 26.0,
+      "fp16_ms": 0.0992,
+      "triton_ms": 0.2395,
+      "cuda_ms": 0.2219,
+      "cuda_bw_gbs": 122.8,
+      "speedup_vs_triton": 1.079,
+      "speedup_vs_fp16": 0.447
+    },
+    {
+      "m": 8,
+      "layer": "qkv_fused",
+      "n": 10240,
+      "k": 8192,
+      "bits": 4,
+      "weight_mb": 42.5,
+      "fp16_ms": 0.1225,
+      "triton_ms": 0.2786,
+      "cuda_ms": 0.2212,
+      "cuda_bw_gbs": 201.4,
+      "speedup_vs_triton": 1.26,
+      "speedup_vs_fp16": 0.554
+    },
+    {
+      "m": 8,
+      "layer": "qkv_fused",
+      "n": 10240,
+      "k": 8192,
+      "bits": 3,
+      "weight_mb": 32.5,
+      "fp16_ms": 0.1225,
+      "triton_ms": 0.2833,
+      "cuda_ms": 0.2625,
+      "cuda_bw_gbs": 129.8,
+      "speedup_vs_triton": 1.079,
+      "speedup_vs_fp16": 0.467
+    },
+    {
+      "m": 8,
+      "layer": "gate_up_fused",
+      "n": 57344,
+      "k": 8192,
+      "bits": 4,
+      "weight_mb": 238.0,
+      "fp16_ms": 0.6227,
+      "triton_ms": 1.4326,
+      "cuda_ms": 1.1678,
+      "cuda_bw_gbs": 213.7,
+      "speedup_vs_triton": 1.227,
+      "speedup_vs_fp16": 0.533
+    },
+    {
+      "m": 8,
+      "layer": "gate_up_fused",
+      "n": 57344,
+      "k": 8192,
+      "bits": 3,
+      "weight_mb": 182.0,
+      "fp16_ms": 0.6227,
+      "triton_ms": 1.452,
+      "cuda_ms": 1.4003,
+      "cuda_bw_gbs": 136.3,
+      "speedup_vs_triton": 1.037,
+      "speedup_vs_fp16": 0.445
+    },
+    {
+      "m": 8,
+      "layer": "down_proj",
+      "n": 8192,
+      "k": 28672,
+      "bits": 4,
+      "weight_mb": 119.0,
+      "fp16_ms": 0.3099,
+      "triton_ms": 0.7615,
+      "cuda_ms": 0.703,
+      "cuda_bw_gbs": 177.5,
+      "speedup_vs_triton": 1.083,
+      "speedup_vs_fp16": 0.441
+    },
+    {
+      "m": 8,
+      "layer": "down_proj",
+      "n": 8192,
+      "k": 28672,
+      "bits": 3,
+      "weight_mb": 91.0,
+      "fp16_ms": 0.3099,
+      "triton_ms": 0.7623,
+      "cuda_ms": 0.8252,
+      "cuda_bw_gbs": 115.6,
+      "speedup_vs_triton": 0.924,
+      "speedup_vs_fp16": 0.376
+    }
+  ],
+  "end_to_end_70b": [
+    {
+      "bits": 4,
+      "vram_alloc_mb": 38699.24,
+      "wikitext2_ppl": 4.8676,
+      "fusion_stats": {
+        "n_qkv_groups_fused": 80.0,
+        "n_mlp_groups_fused": 80.0,
+        "orig_packed_linears": 560.0,
+        "fused_packed_linears": 320.0,
+        "launch_reduction_pct": 42.86
+      },
+      "eager_metrics": [
+        {
+          "mode": "eager_cuda_ext",
+          "batch_size": 1,
+          "tok_s": 13.03,
+          "avg_power_w": 313.0,
+          "j_per_token": 24.0207
+        },
+        {
+          "mode": "eager_cuda_ext",
+          "batch_size": 4,
+          "tok_s": 39.34,
+          "avg_power_w": 322.46,
+          "j_per_token": 8.1957
+        },
+        {
+          "mode": "eager_cuda_ext",
+          "batch_size": 8,
+          "tok_s": 39.62,
+          "avg_power_w": 263.17,
+          "j_per_token": 6.6419
+        }
+      ],
+      "cudagraph_metrics": [
+        {
+          "mode": "cudagraph_cuda_ext",
+          "batch_size": 1,
+          "decode_tok_s": 15.15,
+          "total_tok_s": 14.81,
+          "prefill_s": 0.2555,
+          "decode_s": 8.3847,
+          "avg_power_w": 352.61,
+          "j_per_token": 23.2747
+        },
+        {
+          "mode": "cudagraph_cuda_ext",
+          "batch_size": 4,
+          "decode_tok_s": 32.71,
+          "total_tok_s": 32.09,
+          "prefill_s": 0.4256,
+          "decode_s": 15.5298,
+          "avg_power_w": 329.48,
+          "j_per_token": 10.0728
+        },
+        {
+          "mode": "cudagraph_cuda_ext",
+          "batch_size": 8,
+          "decode_tok_s": 32.33,
+          "total_tok_s": 31.94,
+          "prefill_s": 0.6312,
+          "decode_s": 31.4254,
+          "avg_power_w": 282.84,
+          "j_per_token": 8.7485
+        }
+      ],
+      "samples": {
+        "fwht_numpy": "**Fast Walsh-Hadamard Transform (FWHT) Function**\n```python\nimport numpy as np\n\ndef fwht(a):\n    \"\"\"\n    Computes the normalized in-place Fast Walsh-Hadamard Transform (FWHT) of a length-2^k vector.\n\n    Parameters:\n    a (numpy array): Input vector of length 2^k.\n\n    Returns:\n    None (modifies input array in-place)\n    \"\"\"\n    h = a.shape[0]\n    for stride in [1 << i for i in range(h.bit_length() - 1, -1, -1)]:\n        for i in range(0, h, 2 * stride):\n            for j in range(i, i + stride):\n                a[j], a[j + stride] = a[j]",
+        "lru_cache": "### O(1) Thread-Safe LRU Cache Implementation\n\nBelow is a Python implementation of an O(1) thread-safe LRU cache using a combination of a dictionary and a doubly linked list. This implementation does not use `functools.lru_cache` or `OrderedDict`.\n\n```python\nimport threading\nfrom collections import defaultdict\n\nclass Node:\n    \"\"\"Represents a node in the doubly linked list.\"\"\"\n    def __init__(self, key, value):\n        self.key = key\n        self.value = value\n        self.prev = None\n        self.next = None\n\nclass LRUCache:\n    \"\"\"An O(1) thread-safe LRU cache.\"\"\"\n    def __init__(self, capacity: int):\n        self.capacity = capacity\n        self.cache = {}",
+        "muffin_math": "To find the number of full boxes and leftover muffins, we need to follow these steps:\n\n**Step 1: Calculate the total number of muffins made**\nThe baker makes 12 trays of 8 muffins, so the total number of muffins is:\n12 trays x 8 muffins/tray = 12 x 8 = 96 muffins\n\n**Step 2: Calculate the number of muffins sold**\nThe baker sells 45 muffins in the morning, so the number of muffins left is:\n96 muffins - 45 muffins = 51 muffins\n\n**Step 3: Calculate the number of full boxes**\nThe baker packs the remaining muffins into boxes of 7, so the number of full boxes is:\n51 muffins \u00f7"
+      }
+    },
+    {
+      "bits": 3,
+      "vram_alloc_mb": 30604.04,
+      "wikitext2_ppl": 6.7521,
+      "fusion_stats": {
+        "n_qkv_groups_fused": 80.0,
+        "n_mlp_groups_fused": 80.0,
+        "orig_packed_linears": 560.0,
+        "fused_packed_linears": 320.0,
+        "launch_reduction_pct": 42.86
+      },
+      "eager_metrics": [
+        {
+          "mode": "eager_cuda_ext",
+          "batch_size": 1,
+          "tok_s": 13.23,
+          "avg_power_w": 301.39,
+          "j_per_token": 22.7829
+        },
+        {
+          "mode": "eager_cuda_ext",
+          "batch_size": 4,
+          "tok_s": 32.0,
+          "avg_power_w": 278.47,
+          "j_per_token": 8.7015
+        },
+        {
+          "mode": "eager_cuda_ext",
+          "batch_size": 8,
+          "tok_s": 33.59,
+          "avg_power_w": 238.58,
+          "j_per_token": 7.1017
+        }
+      ],
+      "cudagraph_metrics": [
+        {
+          "mode": "cudagraph_cuda_ext",
+          "batch_size": 1,
+          "decode_tok_s": 14.58,
+          "total_tok_s": 14.28,
+          "prefill_s": 0.2559,
+          "decode_s": 8.7082,
+          "avg_power_w": 329.5,
+          "j_per_token": 22.5991
+        },
+        {
+          "mode": "cudagraph_cuda_ext",
+          "batch_size": 4,
+          "decode_tok_s": 27.38,
+          "total_tok_s": 26.98,
+          "prefill_s": 0.4246,
+          "decode_s": 18.5555,
+          "avg_power_w": 287.57,
+          "j_per_token": 10.5028
+        },
+        {
+          "mode": "cudagraph_cuda_ext",
+          "batch_size": 8,
+          "decode_tok_s": 28.15,
+          "total_tok_s": 27.89,
+          "prefill_s": 0.6294,
+          "decode_s": 36.0925,
+          "avg_power_w": 255.28,
+          "j_per_token": 9.0686
+        }
+      ],
+      "samples": {
+        "fwht_numpy": "### Fast Walsh-Hadamard Transform (FWHT) Function\n```python\nimport numpy as np\n\ndef fwht(a):\n    \"\"\"\n    Computes the in-place Fast Walsh-Hadamard Transform (FWHT) of a length-2^k vector.\n\n    Parameters:\n    a (numpy.ndarray): Input vector of length 2^k.\n\n    Returns:\n    None: The input vector is transformed in-place.\n    \"\"\"\n    h = a.shape[0]\n    for i in range(int(np.log2(h))):\n        n = 2 ** i\n        for j in range(0, h, 2 * n):\n            for k in range(n):\n                a1, a2 = a[j + k], a[j + k + n]\n                a[j + k],",
+        "lru_cache": "### LRU Cache Implementation\n#### Overview\nThe following code implements a thread-safe LRU cache in Python. It utilizes a combination of a dictionary for O(1) lookups and a doubly linked list for efficient node insertion and removal.\n\n#### Code\n```python\nimport threading\n\nclass Node:\n    \"\"\"Doubly linked list node.\"\"\"\n    def __init__(self, key, value):\n        self.key = key\n        self.value = value\n        self.prev = None\n        self.next = None\n\nclass LRUCache:\n    \"\"\"Thread-safe LRU cache.\"\"\"\n    def __init__(self, capacity: int):\n        self.capacity = capacity\n        self.cache = {}\n        self.head = Node(0, 0)\n        self.tail = Node(0, 0",
+        "muffin_math": "To find out how many full boxes and leftover muffins the baker has, we need to follow these steps:\n\n1. **Calculate the total number of muffins made**: The baker makes 12 trays of 8 muffins. So, the total number of muffins made is 12 trays * 8 muffins/tray = 96 muffins.\n\n2. **Calculate the number of muffins sold**: The baker sells 45 muffins in the morning.\n\n3. **Calculate the number of muffins remaining**: To find out how many muffins are left, we subtract the number of muffins sold from the total number made. So, 96 muffins - 45 muffins = 51 muffins remaining.\n\n4. **Determine the number of full boxes**: The baker"
+      }
+    }
+  ]
+}
