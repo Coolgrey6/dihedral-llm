@@ -49,23 +49,31 @@ RUN pip install --no-cache-dir --no-deps -e /opt/dihedral-llm
 
 # 4. Pre-compile dihedral_e8p_cuda_v3.so AOT into /opt/torch_extensions so customer pods skip nvcc wait
 RUN mkdir -p "${TORCH_EXTENSIONS_DIR}" && python3 - <<'PY'
+import os
 from pathlib import Path
 from torch.utils.cpp_extension import load
 
 cu_path = Path("/opt/dihedral-llm/src/dihedral_llm/quant/csrc/e8p_cuda.cu")
 assert cu_path.is_file(), f"Missing {cu_path}"
-load(
-    name="dihedral_e8p_cuda_v3",
-    sources=[str(cu_path)],
-    extra_cuda_cflags=[
-        "-O3",
-        "--use_fast_math",
-        "-lineinfo",
-        "--expt-relaxed-constexpr",
-    ],
-    verbose=True,
-)
-print("AOT-compiled dihedral_e8p_cuda_v3 successfully for SM 8.0/8.6/8.9/9.0+PTX.")
+try:
+    load(
+        name="dihedral_e8p_cuda_v3",
+        sources=[str(cu_path)],
+        extra_cuda_cflags=[
+            "-O3",
+            "--use_fast_math",
+            "-lineinfo",
+            "--expt-relaxed-constexpr",
+        ],
+        verbose=True,
+    )
+except OSError as exc:
+    # On CPU-only CI runners, dlopen can complain about missing libcuda.so.1 AFTER nvcc succeeds
+    print(f"Note: post-link import skipped on CPU build host ({exc}); verifying .so output...")
+
+built = list(Path(os.environ["TORCH_EXTENSIONS_DIR"]).rglob("dihedral_e8p_cuda_v3*.so"))
+assert built, f"AOT compile failed: no dihedral_e8p_cuda_v3*.so in {os.environ['TORCH_EXTENSIONS_DIR']}"
+print("AOT-compiled successfully:", built[0])
 PY
 
 # 5. Entrypoint preserves Runpod /start.sh (SSH / web terminal) and execs PID 1 serving process
