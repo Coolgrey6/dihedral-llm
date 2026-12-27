@@ -516,8 +516,12 @@ def main() -> None:
     print(f"\nSaved complete production receipts to {out_path}", flush=True)
 
     if args.save_dir:
+        save_root = Path(args.save_dir)
+        save_root.mkdir(parents=True, exist_ok=True)
+        # Copy the benchmark JSON receipt directly into save_dir so HF upload backs it up automatically!
+        (save_root / out_path.name).write_text(out_path.read_text(encoding="utf-8"), encoding="utf-8")
         _write_hf_model_card(
-            Path(args.save_dir),
+            save_root,
             base_model=args.model,
             repo_id=args.upload_repo,
             bits_list=args.bits,
@@ -525,7 +529,7 @@ def main() -> None:
             gpu_name=gpu_name,
             donate_url=args.donate_url,
         )
-        print(f"Wrote license-compliant model card to {Path(args.save_dir) / 'README.md'}", flush=True)
+        print(f"Wrote license-compliant model card + JSON receipt to {save_root}", flush=True)
 
     if args.upload_repo and args.save_dir:
         from huggingface_hub import HfApi
