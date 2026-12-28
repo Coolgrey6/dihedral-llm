@@ -205,18 +205,34 @@ def fuse_packed_transformer_projections(model: nn.Module) -> Dict[str, float]:
                 attn.v_proj = _FusedSliceProxy(grp, 2)
                 n_qkv_fused += 1
 
-        # Fuse mlp (gate_proj, up_proj)
+        # Fuse mlp (gate_proj, up_proj) — dense or MoE experts/shared_expert
         mlp = getattr(layer, "mlp", None)
-        if mlp is not None and all(
-            isinstance(getattr(mlp, name, None), PackedE8Linear)
-            for name in ("gate_proj", "up_proj")
-        ):
-            sibs = (mlp.gate_proj, mlp.up_proj)
-            if len({(s.bits, s.group_size, s.seed, s.pad, s.codec) for s in sibs}) == 1 and sibs[0].codec == "e8p":
-                grp = FusedPackedE8Group.from_packed_siblings(sibs)
-                mlp.gate_proj = _FusedSliceProxy(grp, 0)
-                mlp.up_proj = _FusedSliceProxy(grp, 1)
+        if mlp is not None:
+            def _try_fuse_gate_up(mod: Optional[nn.Module]) -> bool:
+                if mod is None:
+                    return False
+                if all(isinstance(getattr(mod, name, None), PackedE8Linear) for name in ("gate_proj", "up_proj")):
+                    sibs = (mod.gate_proj, mod.up_proj)
+                    if len({(s.bits, s.group_size, s.seed, s.pad, s.codec) for s in sibs}) == 1 and sibs[0].codec == "e8p":
+                        grp = FusedPackedE8Group.from_packed_siblings(sibs)
+                        mod.gate_proj = _FusedSliceProxy(grp, 0)
+                        mod.up_proj = _FusedSliceProxy(grp, 1)
+                        return True
+                return False
+
+            if _try_fuse_gate_up(mlp):
                 n_mlp_fused += 1
+
+            experts = getattr(mlp, "experts", None)
+            if isinstance(experts, (nn.ModuleList, nn.ModuleDict)):
+                exp_iter = experts.values() if isinstance(experts, nn.ModuleDict) else experts
+                for exp in exp_iter:
+                    if _try_fuse_gate_up(exp):
+                        n_mlp_fused += 1
+
+            for shared_attr in ("shared_expert", "shared_experts"):
+                if _try_fuse_gate_up(getattr(mlp, shared_attr, None)):
+                    n_mlp_fused += 1
 
     fused_linears = sum(1 for m in model.modules() if isinstance(m, PackedE8Linear))
     reduction_pct = (1.0 - fused_linears / max(orig_linears, 1)) * 100.0 if orig_linears else 0.0

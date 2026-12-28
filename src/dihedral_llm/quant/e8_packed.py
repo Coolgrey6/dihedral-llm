@@ -717,15 +717,59 @@ def fold_rmsnorm_into_linears(model: nn.Module) -> list[str]:
             post_norm = getattr(layer, "post_attention_layernorm", None)
             mlp = getattr(layer, "mlp", None)
             if _is_standard_rmsnorm(post_norm) and mlp is not None:
-                projs = [getattr(mlp, n, None) for n in ("gate_proj", "up_proj")]
-                if all(isinstance(p, nn.Linear) for p in projs):
-                    g = post_norm.weight.data.float()
-                    for p in projs:
+                g = post_norm.weight.data.float()
+                dense_projs = [getattr(mlp, n, None) for n in ("gate_proj", "up_proj")]
+                if all(isinstance(p, nn.Linear) for p in dense_projs):
+                    for p in dense_projs:
                         assert isinstance(p, nn.Linear)
                         if p.weight.shape[1] == g.shape[0]:
                             p.weight.data.copy_((p.weight.data.float() * g.unsqueeze(0)).to(p.weight.dtype))
                     post_norm.weight.data.fill_(1.0)
                     folded_norms.append(f"{prefix}.{i}.post_attention_layernorm")
+                else:
+                    experts = getattr(mlp, "experts", None)
+                    router = getattr(mlp, "gate", None)
+                    if router is None:
+                        router = getattr(mlp, "router", None)
+                    if isinstance(experts, (nn.ModuleList, nn.ModuleDict)) and len(experts) > 0 and isinstance(router, nn.Linear):
+                        exp_list = list(experts.values()) if isinstance(experts, nn.ModuleDict) else list(experts)
+                        consumers: list[nn.Linear] = [router]
+                        ok = router.weight.shape[1] == g.shape[0]
+                        for exp in exp_list:
+                            # Skip fused 3D tensor expert layouts (e.g., gate_up_proj Parameter)
+                            if isinstance(getattr(exp, "gate_up_proj", None), nn.Parameter):
+                                ok = False
+                                break
+                            gp = getattr(exp, "gate_proj", None)
+                            up = getattr(exp, "up_proj", None)
+                            if not (isinstance(gp, nn.Linear) and isinstance(up, nn.Linear)):
+                                ok = False
+                                break
+                            if gp.weight.shape[1] != g.shape[0] or up.weight.shape[1] != g.shape[0]:
+                                ok = False
+                                break
+                            consumers.extend((gp, up))
+                        if ok:
+                            for shared_attr in ("shared_expert", "shared_experts"):
+                                se = getattr(mlp, shared_attr, None)
+                                if se is not None:
+                                    for leaf in ("gate_proj", "up_proj"):
+                                        sp = getattr(se, leaf, None)
+                                        if isinstance(sp, nn.Linear) and sp.weight.shape[1] == g.shape[0]:
+                                            consumers.append(sp)
+                                        elif sp is not None:
+                                            ok = False
+                            seg = getattr(mlp, "shared_expert_gate", None)
+                            if isinstance(seg, nn.Linear):
+                                if seg.weight.shape[1] == g.shape[0]:
+                                    consumers.append(seg)
+                                else:
+                                    ok = False
+                        if ok:
+                            for p in consumers:
+                                p.weight.data.copy_((p.weight.data.float() * g.unsqueeze(0)).to(p.weight.dtype))
+                            post_norm.weight.data.fill_(1.0)
+                            folded_norms.append(f"{prefix}.{i}.post_attention_layernorm")
 
     if folded_norms:
         setattr(model, "_dihedral_folded_norms", folded_norms)
@@ -744,7 +788,7 @@ def pack_model_linear_weights(
     model: nn.Module,
     bits: int = 3,
     group_size: int = 64,
-    exclude: Sequence[str] = ("lm_head",),
+    exclude: Sequence[str] = ("lm_head", "router", "gate", "shared_expert_gate"),
     seed: int = 42,
     refine_scale: bool = True,
     codec: str = "e8p",
@@ -783,7 +827,7 @@ def pack_model_linear_weights(
         n_el = mod.weight.numel()
         n_params += n_el
         fp16_bytes += n_el * 2 + (mod.bias.numel() * 2 if mod.bias is not None else 0)
-        if fuse_projections:
+        if fuse_projections or codec == "e8p":
             s_key = _sibling_seed_key(name)
             layer_seed = shared_seeds.setdefault(s_key, seed + idx)
         else:
