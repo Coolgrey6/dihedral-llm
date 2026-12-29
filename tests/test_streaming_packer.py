@@ -17,7 +17,7 @@ if str(ROOT / "scripts") not in sys.path:
 
 from dihedral_llm.quant.e8_fused import fuse_packed_transformer_projections
 from dihedral_llm.quant.e8_packed import load_packed_e8_layers
-from pack_model_streaming import pack_streaming
+from pack_model_streaming import merge_partial_manifests, pack_streaming
 
 
 class _Norm(nn.Module):
@@ -152,6 +152,67 @@ def test_streaming_packer_multi_shard_output(tmp_path: Path) -> None:
 
     loaded, loaded_manifest = load_packed_e8_layers(str(sub), device=torch.device("cpu"))
     assert loaded_manifest["n_layers"] == 14
+    assert len(loaded) == 14
+    fresh = _TinyModel()
+    for name, mod in loaded.items():
+        parts = name.split(".")
+        parent = fresh
+        for p in parts[:-1]:
+            parent = getattr(parent, p)
+        setattr(parent, parts[-1], mod)
+    fuse_stats = fuse_packed_transformer_projections(fresh)
+    assert fuse_stats["n_qkv_groups_fused"] == 2.0
+    assert fuse_stats["n_mlp_groups_fused"] == 2.0
+
+
+def test_streaming_packer_split_layer_range_and_merge(tmp_path: Path) -> None:
+    import shutil
+
+    src = tmp_path / "src_split"
+    p1 = tmp_path / "out_p1"
+    p2 = tmp_path / "out_p2"
+    merged_dir = tmp_path / "merged" / "e8p_3b"
+    _write_two_shard_model(src)
+
+    m1 = pack_streaming(
+        model_ref=str(src),
+        out_dir=str(p1),
+        bits=3,
+        group_size=64,
+        layer_range=(0, 1),
+        weights_filename="e8p_layers-part1.safetensors",
+        device_str="cpu",
+    )
+    m2 = pack_streaming(
+        model_ref=str(src),
+        out_dir=str(p2),
+        bits=3,
+        group_size=64,
+        layer_range=(1, 2),
+        skip_non_linear=True,
+        weights_filename="e8p_layers-part2.safetensors",
+        device_str="cpu",
+    )
+    assert m1["n_layers"] == 7 and m1["weights_file"] == "e8p_layers-part1.safetensors"
+    assert m2["n_layers"] == 7 and m2["weights_file"] == "e8p_layers-part2.safetensors"
+    assert (p1 / "e8p_3b" / "non_linear.safetensors").is_file()
+    assert not (p2 / "e8p_3b" / "non_linear.safetensors").exists()
+
+    merged_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(p1 / "e8p_3b" / "e8p_layers-part1.safetensors", merged_dir)
+    shutil.copy2(p2 / "e8p_3b" / "e8p_layers-part2.safetensors", merged_dir)
+    shutil.copy2(p1 / "e8p_3b" / "non_linear.safetensors", merged_dir)
+    merged_m = merge_partial_manifests(
+        [str(p1 / "e8p_3b"), str(p2 / "e8p_3b")],
+        str(merged_dir / "e8p_manifest.json"),
+    )
+    assert merged_m["n_layers"] == 14
+    assert merged_m["weights_files"] == [
+        "e8p_layers-part1.safetensors",
+        "e8p_layers-part2.safetensors",
+    ]
+
+    loaded, _ = load_packed_e8_layers(str(merged_dir), device=torch.device("cpu"))
     assert len(loaded) == 14
     fresh = _TinyModel()
     for name, mod in loaded.items():

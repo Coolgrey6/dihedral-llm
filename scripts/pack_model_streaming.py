@@ -132,6 +132,65 @@ exact RMSNorm gauge-spike folding enabled).
     (out_root / "README.md").write_text(card, encoding="utf-8")
 
 
+def _in_layer_range(key: str, layer_range: Optional[Tuple[int, int]]) -> bool:
+    if layer_range is None:
+        return True
+    parsed = _parse_layer_info(key)
+    if parsed is None:
+        return False
+    layer_idx = parsed[0]
+    return layer_range[0] <= layer_idx < layer_range[1]
+
+
+def merge_partial_manifests(part_dirs: Sequence[str], out_manifest_path: str) -> Dict[str, object]:
+    """Merge split-range e8p_manifest.json files into one unified multi-shard manifest."""
+    weights_files: List[str] = []
+    layers: Dict[str, Dict[str, object]] = {}
+    folded_norms: set[str] = set()
+    total_mb = 0.0
+    base_meta: Dict[str, object] = {}
+    codec = "e8p"
+    fmt = "safetensors"
+    rmsnorm_folded = False
+
+    for pdir in part_dirs:
+        m = json.loads((Path(pdir) / "e8p_manifest.json").read_text(encoding="utf-8"))
+        wf = m.get("weights_files")
+        if isinstance(wf, list):
+            weights_files.extend(str(x) for x in wf)
+        elif m.get("weights_file"):
+            weights_files.append(str(m["weights_file"]))
+        layers.update(m.get("layers", {}))
+        folded_norms.update(str(n) for n in m.get("folded_norms", []))
+        total_mb += float(m.get("total_mb", 0.0))
+        codec = str(m.get("codec", codec))
+        fmt = str(m.get("format", fmt))
+        rmsnorm_folded = rmsnorm_folded or bool(m.get("rmsnorm_folded", False))
+        if not base_meta and isinstance(m.get("metadata"), dict):
+            base_meta = dict(m["metadata"])
+
+    merged: Dict[str, object] = {
+        "weights_files": weights_files,
+        "format": fmt,
+        "n_layers": len(layers),
+        "total_mb": round(total_mb, 2),
+        "codec": codec,
+        "rmsnorm_folded": rmsnorm_folded,
+        "folded_norms": sorted(folded_norms),
+        "layers": layers,
+        "metadata": {
+            **base_meta,
+            "merged_parts": len(part_dirs),
+            "n_folded_norms": len(folded_norms),
+            "packed_mb": round(total_mb, 2),
+        },
+    }
+    out_p = Path(out_manifest_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    return merged
+
+
 def pack_streaming(
     model_ref: str,
     out_dir: str,
@@ -144,6 +203,9 @@ def pack_streaming(
     fold_rmsnorm: bool = True,
     cleanup_shards: bool = False,
     max_shard_mb: float = 0.0,
+    layer_range: Optional[Tuple[int, int]] = None,
+    skip_non_linear: bool = False,
+    weights_filename: Optional[str] = None,
     device_str: Optional[str] = None,
 ) -> Dict[str, object]:
     t0 = time.perf_counter()
@@ -178,7 +240,7 @@ def pack_streaming(
         else:
             packable_keys.append(k)
 
-    # Pre-assign deterministic sibling seeds matching pack_model_linear_weights()
+    # Pre-assign deterministic sibling seeds from the FULL sorted key list so split runs match exactly!
     seed_by_mod: Dict[str, int] = {}
     shared_seeds: Dict[str, int] = {}
     for idx, k in enumerate(packable_keys):
@@ -186,21 +248,36 @@ def pack_streaming(
         s_key = _sibling_seed_key(mod_name)
         seed_by_mod[mod_name] = shared_seeds.setdefault(s_key, seed + idx)
 
-    # Identify foldable norms per layer: only fold a norm if ALL its consumer weights are present
+    if layer_range is not None:
+        packable_keys = [k for k in packable_keys if _in_layer_range(k, layer_range)]
+        print(
+            f"[streaming-pack] Filtered to layer_range=[{layer_range[0]}, {layer_range[1]}) -> {len(packable_keys)} linear layers.",
+            flush=True,
+        )
+
+    # Identify foldable norms per layer (restricted to layer_range if set)
     norms_by_layer_attn: Dict[int, str] = {}
     norms_by_layer_mlp: Dict[int, str] = {}
+    nl_keys_to_read: List[str] = []
     for k in non_linear_keys:
         m = re.match(r"^model\.layers\.(\d+)\.(input_layernorm|post_attention_layernorm)\.weight$", k)
         if m:
             idx = int(m.group(1))
-            if m.group(2) == "input_layernorm":
-                norms_by_layer_attn[idx] = k
-            else:
-                norms_by_layer_mlp[idx] = k
+            in_rng = layer_range is None or (layer_range[0] <= idx < layer_range[1])
+            if in_rng:
+                if m.group(2) == "input_layernorm":
+                    norms_by_layer_attn[idx] = k
+                else:
+                    norms_by_layer_mlp[idx] = k
+                nl_keys_to_read.append(k)
+            elif not skip_non_linear:
+                nl_keys_to_read.append(k)
+        elif not skip_non_linear:
+            nl_keys_to_read.append(k)
 
     # Pass 1: Extract non-linear tensors & RMSNorm gammas from only the shards containing them
     nl_shards: Dict[str, List[str]] = {}
-    for k in non_linear_keys:
+    for k in nl_keys_to_read:
         nl_shards.setdefault(weight_map[k], []).append(k)
 
     norm_gammas: Dict[str, torch.Tensor] = {}
@@ -208,7 +285,7 @@ def pack_streaming(
     folded_norms: List[str] = []
 
     print(
-        f"[streaming-pack] Pass 1: reading {len(nl_shards)} shard(s) for {len(non_linear_keys)} non-linear/norm tensors...",
+        f"[streaming-pack] Pass 1: reading {len(nl_shards)} shard(s) for {len(nl_keys_to_read)} non-linear/norm tensors (skip_non_linear={skip_non_linear})...",
         flush=True,
     )
     for shard_name, keys in sorted(nl_shards.items()):
@@ -218,9 +295,10 @@ def pack_streaming(
                 t = f.get_tensor(k)
                 if fold_rmsnorm and (k.endswith(".input_layernorm.weight") or k.endswith(".post_attention_layernorm.weight")):
                     norm_gammas[k] = t.float().clone()
-                    non_linear_tensors[k] = torch.ones_like(t)
+                    if not skip_non_linear:
+                        non_linear_tensors[k] = torch.ones_like(t)
                     folded_norms.append(k[:-7])
-                else:
+                elif not skip_non_linear:
                     non_linear_tensors[k] = t.clone()
         # Only delete shard now if it does not also hold packable weights we need in Pass 2
         has_packable = any(weight_map[pk] == shard_name for pk in packable_keys)
@@ -228,7 +306,7 @@ def pack_streaming(
             _maybe_unlink(shard_path, is_local=is_local, cleanup=cleanup_shards)
 
     # Also fold router / shared_expert_gate linear weights living in non_linear_tensors
-    if fold_rmsnorm:
+    if fold_rmsnorm and not skip_non_linear:
         for k in list(non_linear_tensors.keys()):
             parsed = _parse_layer_info(k)
             if parsed is None or not k.endswith(".weight"):
@@ -242,7 +320,8 @@ def pack_streaming(
                     if w.shape[1] == g.shape[0]:
                         non_linear_tensors[k] = (w.float() * g.unsqueeze(0)).to(w.dtype)
 
-    save_file(non_linear_tensors, str(sub_dir / "non_linear.safetensors"))
+    if not skip_non_linear:
+        save_file(non_linear_tensors, str(sub_dir / "non_linear.safetensors"))
     del non_linear_tensors
     gc.collect()
 
@@ -265,7 +344,7 @@ def pack_streaming(
         if max_shard_bytes > 0:
             fname = f"e8p_layers-{len(written_shards) + 1:05d}.safetensors"
         else:
-            fname = "e8p_layers.safetensors"
+            fname = weights_filename or "e8p_layers.safetensors"
         save_file(packed_tensors, str(sub_dir / fname))
         written_shards.append(fname)
         packed_tensors.clear()
@@ -385,7 +464,7 @@ def pack_streaming(
     weights_fields: Dict[str, object] = (
         {"weights_files": written_shards}
         if max_shard_bytes > 0
-        else {"weights_file": written_shards[0] if written_shards else "e8p_layers.safetensors"}
+        else {"weights_file": written_shards[0] if written_shards else (weights_filename or "e8p_layers.safetensors")}
     )
     manifest = {
         **weights_fields,
@@ -395,6 +474,7 @@ def pack_streaming(
         "codec": "e8p",
         "rmsnorm_folded": bool(fold_rmsnorm and len(folded_norms) > 0),
         "folded_norms": sorted(set(folded_norms)),
+        **({"layer_range": [layer_range[0], layer_range[1]]} if layer_range is not None else {}),
         "layers": layer_meta,
         "metadata": {
             "base_model": model_ref,
@@ -444,6 +524,25 @@ def main() -> int:
         default=False,
         help="Delete large .safetensors output files after successful Hugging Face upload (keeps manifest & README).",
     )
+    parser.add_argument(
+        "--layer-range",
+        type=int,
+        nargs=2,
+        metavar=("START", "END"),
+        default=None,
+        help="Pack only transformer layers START <= idx < END (for splitting 70B+ across Kaggle jobs).",
+    )
+    parser.add_argument(
+        "--skip-non-linear",
+        action="store_true",
+        default=False,
+        help="Skip saving non_linear.safetensors (used on Part 2+ of a split pack).",
+    )
+    parser.add_argument(
+        "--weights-filename",
+        default=None,
+        help="Custom output filename for single-file packed weights (e.g. e8p_layers-part1.safetensors).",
+    )
     parser.add_argument("--device", default=None)
     parser.add_argument("--upload", action="store_true", default=False)
     parser.add_argument("--repo-id", default="")
@@ -461,6 +560,9 @@ def main() -> int:
         fold_rmsnorm=not args.no_fold_rmsnorm,
         cleanup_shards=args.cleanup_shards,
         max_shard_mb=args.max_shard_mb,
+        layer_range=(args.layer_range[0], args.layer_range[1]) if args.layer_range else None,
+        skip_non_linear=args.skip_non_linear,
+        weights_filename=args.weights_filename,
         device_str=args.device,
     )
 
