@@ -300,10 +300,8 @@ def pack_streaming(
                     folded_norms.append(k[:-7])
                 elif not skip_non_linear:
                     non_linear_tensors[k] = t.clone()
-        # Only delete shard now if it does not also hold packable weights we need in Pass 2
-        has_packable = any(weight_map[pk] == shard_name for pk in packable_keys)
-        if not has_packable:
-            _maybe_unlink(shard_path, is_local=is_local, cleanup=cleanup_shards)
+        # Always reclaim Pass 1 shards immediately so massive MoE models never exhaust root disk
+        _maybe_unlink(shard_path, is_local=is_local, cleanup=cleanup_shards)
 
     # Also fold router / shared_expert_gate linear weights living in non_linear_tensors
     if fold_rmsnorm and not skip_non_linear:
