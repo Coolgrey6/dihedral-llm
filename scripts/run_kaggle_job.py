@@ -18,12 +18,15 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import base64
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -81,28 +84,50 @@ def slug_to_title(slug: str) -> str:
     return " ".join(w.capitalize() for w in words) or "Dihedral Auto Runner"
 
 
-def render_remote_script(repo_url: str, ref: str, cmd: str, hf_secret: Optional[str]) -> str:
+def build_local_bundle_b64(repo_root: Path) -> str:
+    """Pack pyproject.toml, src/dihedral_llm, and scripts/pack_model_streaming.py into base64 tar.gz."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for rel in ("pyproject.toml", "src/dihedral_llm", "scripts/pack_model_streaming.py"):
+            p = repo_root / rel
+            if p.exists():
+                tar.add(str(p), arcname=rel, filter=lambda ti: None if ("__pycache__" in ti.name or ti.name.endswith(".pyc")) else ti)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def render_remote_script(
+    repo_url: str,
+    ref: str,
+    cmd: str,
+    hf_secret: Optional[str],
+    bundle_b64: str = "",
+) -> str:
     """Build the self-contained Python script pushed to Kaggle."""
     config = {
         "repo_url": repo_url,
         "ref": ref,
         "cmd": cmd,
         "hf_secret": hf_secret or "",
+        "use_bundle": bool(bundle_b64),
     }
     cfg_json = json.dumps(config, indent=2)
     return f'''"""Auto-generated Kaggle GPU runner script (dihedral-llm/scripts/run_kaggle_job.py)."""
 
 from __future__ import annotations
 
+import base64
 import datetime
+import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 
 CFG = json.loads({cfg_json!r})
+BUNDLE_B64 = {bundle_b64!r}
 WORK = Path("/kaggle/working")
 REPO = Path("/tmp/dihedral-llm")
 LOG_PATH = WORK / "job_stdout.log"
@@ -180,27 +205,35 @@ def main() -> int:
                 except Exception as exc:
                     _log(f"Warning: HF secret {{hf_secret!r}} unavailable in headless kernel ({{exc}})", log_f)
 
-            # Clone or update repo
-            if not REPO.is_dir():
-                rc = _stream(["git", "clone", CFG["repo_url"], str(REPO)], WORK, env, log_f)
-                if rc != 0:
-                    raise RuntimeError(f"git clone failed (exit {{rc}})")
+            # Extract embedded local bundle (keeps private GitHub repo private!) or clone git repo
+            if CFG.get("use_bundle") and BUNDLE_B64:
+                _log("Extracting embedded local dihedral-llm bundle...", log_f)
+                REPO.mkdir(parents=True, exist_ok=True)
+                raw = base64.b64decode(BUNDLE_B64.encode("ascii"))
+                with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tar:
+                    tar.extractall(str(REPO))
+                git_sha = "local-bundle"
             else:
-                rc = _stream(["git", "-C", str(REPO), "fetch", "--all", "--tags"], WORK, env, log_f)
+                if not REPO.is_dir():
+                    rc = _stream(["git", "clone", CFG["repo_url"], str(REPO)], WORK, env, log_f)
+                    if rc != 0:
+                        raise RuntimeError(f"git clone failed (exit {{rc}})")
+                else:
+                    rc = _stream(["git", "-C", str(REPO), "fetch", "--all", "--tags"], WORK, env, log_f)
+                    if rc != 0:
+                        raise RuntimeError(f"git fetch failed (exit {{rc}})")
+
+                rc = _stream(["git", "-C", str(REPO), "checkout", CFG["ref"]], WORK, env, log_f)
                 if rc != 0:
-                    raise RuntimeError(f"git fetch failed (exit {{rc}})")
+                    raise RuntimeError(f"git checkout {{CFG['ref']!r}} failed (exit {{rc}})")
 
-            rc = _stream(["git", "-C", str(REPO), "checkout", CFG["ref"]], WORK, env, log_f)
-            if rc != 0:
-                raise RuntimeError(f"git checkout {{CFG['ref']!r}} failed (exit {{rc}})")
+                # Fast-forward if tracking a branch
+                _stream(["git", "-C", str(REPO), "pull", "--ff-only"], WORK, env, log_f)
 
-            # Fast-forward if tracking a branch
-            _stream(["git", "-C", str(REPO), "pull", "--ff-only"], WORK, env, log_f)
-
-            git_sha = subprocess.check_output(
-                ["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
-                text=True,
-            ).strip()
+                git_sha = subprocess.check_output(
+                    ["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
+                    text=True,
+                ).strip()
             _log(f"Checked out commit {{git_sha}}", log_f)
 
             # Install package editable
@@ -315,6 +348,8 @@ def main() -> int:
     parser.add_argument("--timeout-min", type=int, default=120, help="Max wait time in minutes (default: 120)")
     parser.add_argument("--kernel-type", choices=["notebook", "script"], default="notebook",
                         help="Kaggle kernel format (default: notebook with GPU metadata)")
+    parser.add_argument("--bundle-local", action="store_true",
+                        help="Embed src/dihedral_llm + scripts/pack_model_streaming.py into private Kaggle script (no public GitHub clone needed)")
     parser.add_argument("--no-wait", action="store_true", help="Push job and exit immediately without polling")
     parser.add_argument("--dry-run", action="store_true", help="Generate staging files without calling Kaggle API")
     parser.add_argument("--keep-tmp", action="store_true", help="Preserve temporary staging directory")
@@ -333,7 +368,8 @@ def main() -> int:
     try:
         meta = build_metadata(username, slug, title, kernel_type=args.kernel_type)
         meta_file = stage_dir / "kernel-metadata.json"
-        script_src = render_remote_script(args.repo_url, args.ref, args.cmd, args.hf_secret)
+        bundle_b64 = build_local_bundle_b64(Path(__file__).resolve().parents[1]) if args.bundle_local else ""
+        script_src = render_remote_script(args.repo_url, args.ref, args.cmd, args.hf_secret, bundle_b64=bundle_b64)
         code_file = stage_dir / meta["code_file"]
         meta_file.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         if args.kernel_type == "notebook":
