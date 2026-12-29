@@ -19,12 +19,15 @@ ARGS=(
   --model "${MODEL}"
   --bits "${BITS}"
   --fuse
-  --cudagraph
   --max-cache-len "${MAX_CACHE_LEN}"
   --cache-dir "${HF_HOME}"
   --host 0.0.0.0
   --port "${PORT}"
 )
+
+if [ "${GREENAI_CUDAGRAPH:-1}" != "0" ]; then
+  ARGS+=(--cudagraph)
+fi
 
 if [ -n "${DIHEDRAL_PACKED_DIR:-}" ]; then
   ARGS+=(--packed-dir "${DIHEDRAL_PACKED_DIR}")

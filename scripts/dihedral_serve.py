@@ -204,14 +204,36 @@ class DihedralServingEngine:
         return 0.0
 
     def warmup(self) -> None:
-        """Warm up CUDA kernels & CUDA-graph capture before accepting customer traffic."""
+        """Warm up CUDA kernels & CUDA-graph capture before accepting customer traffic.
+
+        If CUDA-graph capture fails (e.g., MoE dynamic expert routing with torch.where),
+        automatically disable CUDA-graph mode and warm up cleanly in eager DP4A mode.
+        """
         if self.device.type != "cuda":
             return
         try:
             _ = self.generate_text("Hello", max_tokens=4, temperature=0.0, record_metrics=False)
             print("[dihedral-serve] Startup warmup & CUDA-graph capture complete.", flush=True)
         except Exception as exc:
-            print(f"[dihedral-serve] Warmup warning (continuing): {exc}", flush=True)
+            if self._cg_decoder is not None:
+                print(
+                    f"[dihedral-serve] CUDA-graph warmup unsupported for this architecture ({exc}); "
+                    "falling back cleanly to eager DP4A mode.",
+                    flush=True,
+                )
+                self._cg_decoder = None
+                self.use_cudagraph = False
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                try:
+                    _ = self.generate_text("Hello", max_tokens=4, temperature=0.0, record_metrics=False)
+                    print("[dihedral-serve] Eager DP4A warmup complete.", flush=True)
+                except Exception as exc2:
+                    print(f"[dihedral-serve] Eager warmup warning (continuing): {exc2}", flush=True)
+            else:
+                print(f"[dihedral-serve] Warmup warning (continuing): {exc}", flush=True)
 
     def _record_usage(
         self,
