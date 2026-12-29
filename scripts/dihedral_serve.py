@@ -863,26 +863,47 @@ def _resolve_packed_dir(args: argparse.Namespace, token: Optional[str]) -> Optio
     if not packed_repo:
         return None
 
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import HfApi, snapshot_download
 
-    subdir = args.packed_subdir or f"e8p_{args.bits}b_gptq"
+    explicit_sub = (args.packed_subdir or os.environ.get("DIHEDRAL_PACKED_SUBDIR") or "").strip()
+    candidates = [explicit_sub] if explicit_sub else [f"e8p_{args.bits}b_gptq", f"e8p_{args.bits}b"]
+
     cache_root = Path(args.cache_dir)
     cache_root.mkdir(parents=True, exist_ok=True)
     local_root = cache_root / "packed_repos" / packed_repo.replace("/", "__")
+
+    # Fast local cache hit
+    for cand in candidates:
+        local_cand = local_root / cand
+        if (local_cand / "e8p_manifest.json").is_file():
+            return str(local_cand)
+
+    # Probe HF repo files to pick e8p_{bits}b_gptq if present, else e8p_{bits}b
+    chosen = candidates[0]
+    if len(candidates) > 1:
+        try:
+            repo_files = set(HfApi(token=token).list_repo_files(packed_repo))
+            for cand in candidates:
+                if f"{cand}/e8p_manifest.json" in repo_files:
+                    chosen = cand
+                    break
+        except Exception:
+            pass
+
     print(
-        f"[dihedral-serve] Syncing pre-packed bundle {packed_repo}/{subdir} -> {local_root}...",
+        f"[dihedral-serve] Syncing pre-packed bundle {packed_repo}/{chosen} -> {local_root}...",
         flush=True,
     )
     snapshot_download(
         repo_id=packed_repo,
-        allow_patterns=[f"{subdir}/*"],
+        allow_patterns=[f"{chosen}/*"],
         local_dir=str(local_root),
         token=token,
     )
-    candidate = local_root / subdir
+    candidate = local_root / chosen
     if not (candidate / "e8p_manifest.json").is_file():
         raise FileNotFoundError(
-            f"Expected {candidate / 'e8p_manifest.json'} after downloading {packed_repo}/{subdir}"
+            f"Expected {candidate / 'e8p_manifest.json'} after downloading {packed_repo}/{chosen}"
         )
     return str(candidate)
 

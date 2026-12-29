@@ -356,3 +356,41 @@ def test_dihedral_serve_auth_json_and_sse_streaming() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_resolve_packed_dir_falls_back_to_non_gptq_subdir(tmp_path: Path, monkeypatch) -> None:
+    import argparse
+    import huggingface_hub
+    from dihedral_serve import _resolve_packed_dir
+
+    args = argparse.Namespace(
+        packed_dir="",
+        packed_repo="you-are-ok-enough/Qwen3-32B-Dihedral-E8P",
+        packed_subdir="",
+        bits=3,
+        cache_dir=str(tmp_path),
+    )
+
+    class _FakeHfApi:
+        def __init__(self, token=None) -> None:
+            pass
+
+        def list_repo_files(self, repo_id: str):
+            assert repo_id == args.packed_repo
+            return ["README.md", "e8p_3b/e8p_manifest.json", "e8p_3b/e8p_layers.safetensors"]
+
+    called = {}
+
+    def _fake_snapshot_download(repo_id, allow_patterns, local_dir, token=None):
+        called["allow_patterns"] = allow_patterns
+        d = Path(local_dir) / "e8p_3b"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "e8p_manifest.json").write_text("{}")
+        return local_dir
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", _FakeHfApi)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _fake_snapshot_download)
+
+    out = _resolve_packed_dir(args, token=None)
+    assert called["allow_patterns"] == ["e8p_3b/*"]
+    assert out.endswith("e8p_3b")
