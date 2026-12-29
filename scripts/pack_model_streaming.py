@@ -143,6 +143,7 @@ def pack_streaming(
     refine_scale: bool = True,
     fold_rmsnorm: bool = True,
     cleanup_shards: bool = False,
+    max_shard_mb: float = 0.0,
     device_str: Optional[str] = None,
 ) -> Dict[str, object]:
     t0 = time.perf_counter()
@@ -251,6 +252,26 @@ def pack_streaming(
         pack_shards.setdefault(weight_map[k], []).append(k)
 
     packed_tensors: Dict[str, torch.Tensor] = {}
+    packed_buf_bytes = 0
+    written_shards: List[str] = []
+    max_shard_bytes = int(max_shard_mb * 1024 * 1024) if max_shard_mb > 0 else 0
+
+    def _flush_packed_shard(force_final: bool = False) -> None:
+        nonlocal packed_buf_bytes
+        if not packed_tensors:
+            return
+        if not force_final and max_shard_bytes > 0 and packed_buf_bytes < max_shard_bytes:
+            return
+        if max_shard_bytes > 0:
+            fname = f"e8p_layers-{len(written_shards) + 1:05d}.safetensors"
+        else:
+            fname = "e8p_layers.safetensors"
+        save_file(packed_tensors, str(sub_dir / fname))
+        written_shards.append(fname)
+        packed_tensors.clear()
+        packed_buf_bytes = 0
+        gc.collect()
+
     layer_meta: Dict[str, Dict[str, object]] = {}
     fp16_bytes = 0
     packed_bytes = 0
@@ -311,16 +332,22 @@ def pack_streaming(
                 weight_is_uint16 = pw_cpu.dtype == torch.uint16
                 if weight_is_uint16:
                     pw_cpu = pw_cpu.view(torch.int16)
+                sc_cpu = packed.scales.cpu().contiguous()
                 packed_tensors[f"{mod_name}.packed_weight"] = pw_cpu
-                packed_tensors[f"{mod_name}.scales"] = packed.scales.cpu().contiguous()
+                packed_tensors[f"{mod_name}.scales"] = sc_cpu
+                packed_buf_bytes += pw_cpu.numel() * pw_cpu.element_size() + sc_cpu.numel() * sc_cpu.element_size()
                 has_aux = packed.packed_aux is not None
                 if has_aux:
                     assert packed.packed_aux is not None
-                    packed_tensors[f"{mod_name}.packed_aux"] = packed.packed_aux.cpu().contiguous()
+                    pa_cpu = packed.packed_aux.cpu().contiguous()
+                    packed_tensors[f"{mod_name}.packed_aux"] = pa_cpu
+                    packed_buf_bytes += pa_cpu.numel() * pa_cpu.element_size()
                 has_bias = packed.bias is not None
                 if has_bias:
                     assert packed.bias is not None
-                    packed_tensors[f"{mod_name}.bias"] = packed.bias.cpu().contiguous()
+                    bi_cpu = packed.bias.cpu().contiguous()
+                    packed_tensors[f"{mod_name}.bias"] = bi_cpu
+                    packed_buf_bytes += bi_cpu.numel() * bi_cpu.element_size()
 
                 layer_meta[mod_name] = {
                     "in_features": packed.in_features,
@@ -336,6 +363,8 @@ def pack_streaming(
                 }
                 n_packed += 1
                 del w, lin, packed
+                if max_shard_bytes > 0 and packed_buf_bytes >= max_shard_bytes:
+                    _flush_packed_shard(force_final=False)
 
         _maybe_unlink(shard_path, is_local=is_local, cleanup=cleanup_shards)
         gc.collect()
@@ -347,14 +376,19 @@ def pack_streaming(
             flush=True,
         )
 
-    save_file(packed_tensors, str(sub_dir / "e8p_layers.safetensors"))
+    _flush_packed_shard(force_final=True)
     packed_mb = round(packed_bytes / (1024.0 * 1024.0), 2)
     fp16_mb = round(fp16_bytes / (1024.0 * 1024.0), 2)
     ratio = round(fp16_bytes / max(packed_bytes, 1), 3)
     eff_bpp = round(8.0 * packed_bytes / max(fp16_bytes // 2, 1), 3)
 
+    weights_fields: Dict[str, object] = (
+        {"weights_files": written_shards}
+        if max_shard_bytes > 0
+        else {"weights_file": written_shards[0] if written_shards else "e8p_layers.safetensors"}
+    )
     manifest = {
-        "weights_file": "e8p_layers.safetensors",
+        **weights_fields,
         "format": "safetensors",
         "n_layers": n_packed,
         "total_mb": packed_mb,
@@ -398,6 +432,18 @@ def main() -> int:
     parser.add_argument("--no-refine-scale", action="store_true", default=False)
     parser.add_argument("--no-fold-rmsnorm", action="store_true", default=False)
     parser.add_argument("--cleanup-shards", action="store_true", default=False)
+    parser.add_argument(
+        "--max-shard-mb",
+        type=float,
+        default=0.0,
+        help="Flush packed output into e8p_layers-0000*.safetensors shards once buffer hits this size (0 = single file).",
+    )
+    parser.add_argument(
+        "--cleanup-output-after-upload",
+        action="store_true",
+        default=False,
+        help="Delete large .safetensors output files after successful Hugging Face upload (keeps manifest & README).",
+    )
     parser.add_argument("--device", default=None)
     parser.add_argument("--upload", action="store_true", default=False)
     parser.add_argument("--repo-id", default="")
@@ -414,6 +460,7 @@ def main() -> int:
         refine_scale=not args.no_refine_scale,
         fold_rmsnorm=not args.no_fold_rmsnorm,
         cleanup_shards=args.cleanup_shards,
+        max_shard_mb=args.max_shard_mb,
         device_str=args.device,
     )
 
@@ -431,6 +478,12 @@ def main() -> int:
             commit_message=f"Streaming E8P {args.bits}-bit pack for {args.model}",
         )
         print(f"[streaming-pack] Uploaded to https://huggingface.co/{args.repo_id}", flush=True)
+        if args.cleanup_output_after_upload:
+            removed = 0
+            for sf in Path(args.out_dir).rglob("*.safetensors"):
+                sf.unlink(missing_ok=True)
+                removed += 1
+            print(f"[streaming-pack] Cleaned up {removed} local .safetensors file(s) post-upload.", flush=True)
     return 0
 
 

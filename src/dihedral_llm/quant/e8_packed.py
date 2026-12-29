@@ -1056,16 +1056,24 @@ def load_packed_e8_layers(
 
     in_path = Path(in_dir)
     manifest = json.loads((in_path / "e8p_manifest.json").read_text(encoding="utf-8"))
-    weights_path = str(in_path / str(manifest["weights_file"]))
     fmt = str(manifest.get("format", "safetensors"))
     dev = torch.device(device)
 
+    weight_files_raw = manifest.get("weights_files")
+    if isinstance(weight_files_raw, list) and len(weight_files_raw) > 0:
+        weight_paths = [str(in_path / str(wf)) for wf in weight_files_raw]
+    else:
+        weight_paths = [str(in_path / str(manifest["weights_file"]))]
+
+    tensors: Dict[str, torch.Tensor] = {}
     if fmt == "safetensors":
         from safetensors.torch import load_file
 
-        tensors = load_file(weights_path, device=str(dev))
+        for wp in weight_paths:
+            tensors.update(load_file(wp, device=str(dev)))
     else:
-        tensors = torch.load(weights_path, map_location=dev, weights_only=True)
+        for wp in weight_paths:
+            tensors.update(torch.load(wp, map_location=dev, weights_only=True))
 
     layers_meta = manifest["layers"]
     layer_map: Dict[str, PackedE8Linear] = _PackedLayerMap(

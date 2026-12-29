@@ -128,3 +128,38 @@ def test_streaming_packer_two_shard_roundtrip(tmp_path: Path, bits: int) -> None
     fuse_stats = fuse_packed_transformer_projections(fresh)
     assert fuse_stats["n_qkv_groups_fused"] == 2.0
     assert fuse_stats["n_mlp_groups_fused"] == 2.0
+
+
+def test_streaming_packer_multi_shard_output(tmp_path: Path) -> None:
+    src = tmp_path / "src_model_ms"
+    out = tmp_path / "out_bundle_ms"
+    _write_two_shard_model(src)
+
+    manifest = pack_streaming(
+        model_ref=str(src),
+        out_dir=str(out),
+        bits=3,
+        group_size=64,
+        max_shard_mb=0.01,
+        device_str="cpu",
+    )
+
+    sub = out / "e8p_3b"
+    wfiles = manifest["weights_files"]
+    assert isinstance(wfiles, list) and len(wfiles) >= 2
+    for wf in wfiles:
+        assert (sub / wf).is_file()
+
+    loaded, loaded_manifest = load_packed_e8_layers(str(sub), device=torch.device("cpu"))
+    assert loaded_manifest["n_layers"] == 14
+    assert len(loaded) == 14
+    fresh = _TinyModel()
+    for name, mod in loaded.items():
+        parts = name.split(".")
+        parent = fresh
+        for p in parts[:-1]:
+            parent = getattr(parent, p)
+        setattr(parent, parts[-1], mod)
+    fuse_stats = fuse_packed_transformer_projections(fresh)
+    assert fuse_stats["n_qkv_groups_fused"] == 2.0
+    assert fuse_stats["n_mlp_groups_fused"] == 2.0
