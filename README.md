@@ -4,7 +4,7 @@ Bit-packed **E₈ lattice quantization** with a **high-bandwidth `DP4A` CUDA C++
 
 - **Core quantization & serving stack:** `src/dihedral_llm/quant/e8p_codec.py` (2 KiB L1-resident `E8P` + Residual-E₈), `src/dihedral_llm/quant/e8s_codec.py` (`D₄⊕D₄` 1.50-bit / 1.75-bit `E8S`), `src/dihedral_llm/quant/csrc/e8p_cuda.cu` & `e8p_cuda.py` (v3 `DP4A` `uint2` 4 KiB LUT + fused warp-shuffle RHT+`int8` CUDA C++ engine reaching `811 GB/s` end-to-end / `960 GB/s` raw on A100), `src/dihedral_llm/quant/e8_cudagraph.py` (`CUDAGraphE8Decoder` over `StaticCache`), `src/dihedral_llm/quant/vllm_e8p.py` (`DihedralE8PConfig` / `DihedralE8PLinearMethod` vLLM plugin), `src/dihedral_llm/quant/e8p_triton.py` (Triton fallback), `src/dihedral_llm/quant/e8_fused.py` (zero-copy QKV + Gate/Up fusion), `src/dihedral_llm/quant/e8_kv_packed.py` & `e8_kv_triton.py` (real bit-packed `PackedE8KVCache` + fused zero-materialization KV attention), `src/dihedral_llm/quant/e8p_gptq.py` (unified Block-8 Cholesky `GPTQ + E8P/E8S`), and `src/dihedral_llm/quant/e8_packed.py` (`PackedE8Linear`).
 - **Attribution & scope:** Pass 3–7 quantization (`src/dihedral_llm/quant/`) builds on classical E₈ lattice geometry and established quantization methods — Conway–Sloane $O(8)$ decoding (1982), QuIP#-style 2 KiB `E8P` codebooks (Tseng et al., 2024), GPTQ/LDLQ (Frantar et al., 2023), and KIVI KV-cache layout (Liu et al., 2024) — contributing our open-source `DP4A` CUDA C++ and Triton `E8P`/`E8S` kernels, CUDA-graph decoder, vLLM quantization plugin, exact RMSNorm gauge-spike folding, zero-copy QKV+MLP fusion, real bit-packed `PackedE8KVCache`, unified Block-8 `GPTQ`, and NVML hardware receipts. DihedralCore's original Series A/S priors (Green parity, 14-step clock, 600-cell/folding, and pure-math [Series S10](https://www.dihedralcore.com/series-s10)) live separately in `src/dihedral_llm/geometry/` (Pass 1–2 below).
-- **License:** Open-source under **Apache 2.0** ([`LICENSE`](LICENSE)). Managed single-GPU private hosting, PDF/DOCX RAG, TOTP 2FA, HIPAA-ready safeguards, and live NVML Scope 3 certificates are hosted at **[GreenAIHosting.com](https://greenaihosting.com)**.
+- **License:** Dual-licensed under **AGPL-3.0-or-later** ([`LICENSE`](LICENSE), [`docs/LICENSING.md`](docs/LICENSING.md)) with commercial non-AGPL licenses available (`hello@greenaihosting.com`). Managed single-GPU private hosting, PDF/DOCX RAG, TOTP 2FA, HIPAA-ready safeguards, and live NVML Scope 3 certificates are hosted at **[GreenAIHosting.com](https://greenaihosting.com)**.
 
 > **Deploy privately in 1 click on [GreenAIHosting.com](https://greenaihosting.com)** — flat dedicated pricing, unlimited seats, Zero Data Retention, HIPAA-ready safeguards, auto-sleep, and verified NVML energy receipts.
 
@@ -212,7 +212,7 @@ Two engagement options:
    - Non-AGPL commercial license covering the `E8P` kernel stack and calibration tooling.
    - **Deliverables:** engineering integration into `vLLM`, TensorRT-LLM, or custom PyTorch/Triton serving stacks (including batched decode kernels, KV-cache fusion, or Hessian calibration workflows).
 
-**Contact:** `donniebugden75@gmail.com` — include your target model, GPU fleet, and latency/memory constraints.
+**Contact:** `hello@greenaihosting.com` — include your target model, GPU fleet, and latency/memory constraints.
 
 ---
 
@@ -377,4 +377,4 @@ A successful free-GPU Pass 1 result is a matched TinyStories demonstration: bett
 
 ## License
 
-`AGPL-3.0-or-later`. See [`LICENSE`](LICENSE) and [`docs/LICENSING.md`](docs/LICENSING.md). Commercial non-AGPL licenses are available — contact `donniebugden75@gmail.com`.
+`AGPL-3.0-or-later`. See [`LICENSE`](LICENSE) and [`docs/LICENSING.md`](docs/LICENSING.md). Commercial non-AGPL licenses are available — contact `hello@greenaihosting.com`.

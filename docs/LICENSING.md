@@ -14,7 +14,7 @@ The codebase is licensed under the **GNU Affero General Public License v3.0 or l
 
 Organizations deploying the `E8P` Triton CUDA kernels (`src/dihedral_llm/quant/e8p_codec.py`, `src/dihedral_llm/quant/e8p_triton.py`), `PackedE8Linear`, Block-8 `GPTQ + E8P` calibration (`src/dihedral_llm/quant/e8p_gptq.py`), or other repository modules inside proprietary products, closed-source appliances, or hosted commercial services without AGPL source-disclosure obligations may obtain a commercial non-AGPL license directly from the copyright holder (Donald Bugden / DihedralCore).
 
-Commercial licensing and custom kernel integration inquiries: **`donniebugden75@gmail.com`**
+Commercial licensing and custom kernel integration inquiries: **`hello@greenaihosting.com`**
 
 ## Scope & Third-Party Assets
 
